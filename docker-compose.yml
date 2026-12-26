@@ -1,0 +1,123 @@
+# =====================================================================
+# ITSM 运维工单平台 —— docker-compose（MySQL 8 + Redis 7 + yudao-server）
+#
+# 用法（在仓库根目录）：
+#   1) 先打 jar（Dockerfile 只拷贝 yudao-server/target/yudao-server.jar，不在容器里编译）：
+#        mvn -pl yudao-server -am clean package -DskipTests
+#   2) 启动：
+#        docker compose up -d --build
+#   3) 查看日志 / 健康检查：
+#        docker compose logs -f server
+#        curl http://127.0.0.1:48080/actuator/health
+#   4) 停止并清库（-v 会删掉 MySQL / Redis 数据卷，下次启动重新初始化 SQL）：
+#        docker compose down -v
+#
+# 说明（设计文档 §6.10）：
+#   - 只起 MySQL + Redis + 后端，不含 Elasticsearch / RabbitMQ；
+#     默认 gateway.itsm.search.mode=db、gateway.itsm.mq.mode=local，两者都不需要额外容器。
+#     要打开 ES / RabbitMQ 分支（代码完整但未经真实容器联调，见 README「已知限制」），
+#     自行准备 ES 7/8（装 analysis-ik）与 RabbitMQ 后，用服务端启动参数 ARGS 追加（见下面 server.environment.ARGS）：
+#       ES:  --gateway.itsm.search.mode=elasticsearch --easy-es.address=<es-host>:9200
+#       MQ:  --gateway.itsm.mq.mode=rabbitmq --spring.rabbitmq.host=<rabbit-host>
+#           --spring.rabbitmq.username=... --spring.rabbitmq.password=...
+#     也可以改用等价的环境变量（GATEWAY_ITSM_SEARCH_MODE / GATEWAY_ITSM_MQ_MODE / EASY_ES_ADDRESS ...）。
+#   - MySQL 首次启动（数据卷为空）时，docker-entrypoint-initdb.d 会按文件名**字典序**执行脚本：
+#       01-ruoyi-vue-pro.sql（基座表 + 种子数据，无 USE 语句，由 MYSQL_DATABASE 选库）
+#       02-quartz.sql       （QRTZ_* 表；local profile 用 JDBC JobStore，必须有）
+#       03-itsm.sql         （本项目的 6 张表 + 模板 + 菜单权限 + 定时任务；依赖基座表，必须最后执行）
+#     所以这里用「单文件 bind mount + 数字前缀」而不是挂载整个 ./sql/mysql 目录。
+#     数据卷已存在时 initdb 不会重跑，要重新初始化请 docker compose down -v。
+#   - server 用 yudao-server/Dockerfile，构建上下文是 ./yudao-server（Dockerfile 里 COPY ./target/yudao-server.jar）。
+# =====================================================================
+
+services:
+
+  mysql:
+    image: mysql:8.0
+    container_name: itsm-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-123456}
+      MYSQL_DATABASE: ruoyi-vue-pro
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+      # 不设置 lower-case-table-names（MySQL 8 必须在 initialize 时确定，启动时与初始化值不一致会拒绝启动；
+      # Linux 容器默认 0=区分大小写，本仓库所有 SQL / 代码用的都是全小写表名，无需改动）
+    ports:
+      # 宿主机端口刻意避开 3306 / 6379：本机常已有 MySQL / Redis 服务占用。
+      # 用客户端连容器时：mysql -h 127.0.0.1 -P 13306 -u root -p
+      - "13306:3306"
+    volumes:
+      - itsm-mysql-data:/var/lib/mysql
+      - ./sql/mysql/ruoyi-vue-pro.sql:/docker-entrypoint-initdb.d/01-ruoyi-vue-pro.sql:ro
+      - ./sql/mysql/quartz.sql:/docker-entrypoint-initdb.d/02-quartz.sql:ro
+      - ./sql/mysql/itsm.sql:/docker-entrypoint-initdb.d/03-itsm.sql:ro
+    healthcheck:
+      # 用 127.0.0.1 走 TCP，避免初始化阶段的临时 socket 误报健康
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  redis:
+    image: redis:7
+    container_name: itsm-redis
+    restart: unless-stopped
+    # 不设密码，与 application-local.yaml 的 spring.data.redis（无 password）保持一致
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      # 同 MySQL：避开本机可能已占用的 6379
+      - "16379:6379"
+    volumes:
+      - itsm-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  server:
+    build:
+      context: ./yudao-server
+      dockerfile: Dockerfile
+    image: itsm-server:local
+    container_name: itsm-server
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "48080:48080"
+    environment:
+      # 容器内覆盖 Spring 配置（优先级高于 application-local.yaml 的 127.0.0.1）：
+      # 数据源指向 compose 的 mysql 服务；Redis 指向 redis 服务。
+      SPRING_DATASOURCE_DYNAMIC_DATASOURCE_MASTER_URL: "jdbc:mysql://mysql:3306/ruoyi-vue-pro?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&nullCatalogMeansCurrent=true&rewriteBatchedStatements=true"
+      SPRING_DATASOURCE_DYNAMIC_DATASOURCE_MASTER_USERNAME: "root"
+      SPRING_DATASOURCE_DYNAMIC_DATASOURCE_MASTER_PASSWORD: "${MYSQL_ROOT_PASSWORD:-123456}"
+      # slave 是 lazy 数据源，不覆盖也不影响启动（保持默认的 127.0.0.1 即可，不会被连接）
+      SPRING_DATA_REDIS_HOST: "redis"
+      SPRING_DATA_REDIS_PORT: "6379"
+      # Dockerfile 的启动命令是 `java ${JAVA_OPTS} -jar app.jar $ARGS`，这里追加的命令行参数优先级最高。
+      # 不改 profile（默认 local：captcha 关闭、mock-enable=true 方便 curl 调试；
+      # 生产请改成：--yudao.security.mock-enable=false --spring.profiles.active=dev 并自行配置 dev profile 的连接信息）。
+      # 想打开可选的 ES / MQ 分支，在下面追加（示例）：
+      #   --gateway.itsm.search.mode=elasticsearch --easy-es.address=es:9200
+      ARGS: ""
+    healthcheck:
+      # 只要 48080 端口能建立 TCP 连接即认为进程已起（/actuator/health 也无需登录，可手工 curl 验证）
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/48080"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+
+volumes:
+  itsm-mysql-data:
+  itsm-redis-data:
