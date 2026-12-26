@@ -17,7 +17,8 @@ import static org.mockito.Mockito.when;
 /**
  * {@link TicketCacheStoreRedisImpl} 的单元测试类（设计文档 §6.8.1）
  *
- * 断言 Redis key 严格为 {@code itsm:ticket:{id}}，TTL 由调用方传入（工单 5min / 空值标记 30s）。
+ * 断言 Redis key 为 {@code itsm:ticket:{tenantId}:{id}}（租户安全修正，见 {@link TicketCacheStoreRedisImpl} 类注释），
+ * TTL 由调用方传入（工单 5min / 空值标记 30s）。
  */
 public class TicketCacheStoreRedisImplTest extends BaseMockitoUnitTest {
 
@@ -32,47 +33,49 @@ public class TicketCacheStoreRedisImplTest extends BaseMockitoUnitTest {
     @Test
     public void testGet() {
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
-        when(valueOperations.get("itsm:ticket:10")).thenReturn("{\"id\":10}");
+        when(valueOperations.get("itsm:ticket:1:10")).thenReturn("{\"id\":10}");
 
-        assertEquals("{\"id\":10}", store.get(10L));
-        verify(valueOperations).get("itsm:ticket:10");
+        assertEquals("{\"id\":10}", store.get(1L, 10L));
+        verify(valueOperations).get("itsm:ticket:1:10");
     }
 
     @Test
     public void testGet_miss() {
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
-        when(valueOperations.get("itsm:ticket:999")).thenReturn(null);
-        assertNull(store.get(999L));
+        when(valueOperations.get("itsm:ticket:1:999")).thenReturn(null);
+        assertNull(store.get(1L, 999L));
     }
 
     @Test
     public void testSet() {
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
 
-        store.set(10L, "value", 300L);
+        store.set(1L, 10L, "value", 300L);
 
-        verify(valueOperations).set("itsm:ticket:10", "value", Duration.ofSeconds(300));
+        verify(valueOperations).set("itsm:ticket:1:10", "value", Duration.ofSeconds(300));
     }
 
     @Test
     public void testSet_nullMarkerShortTtl() {
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
 
-        store.set(999L, TicketCacheService.NULL_MARKER, TicketCacheService.NULL_MARKER_TTL_SECONDS);
+        store.set(1L, 999L, TicketCacheService.NULL_MARKER, TicketCacheService.NULL_MARKER_TTL_SECONDS);
 
-        verify(valueOperations).set("itsm:ticket:999", "__NULL__", Duration.ofSeconds(30));
+        verify(valueOperations).set("itsm:ticket:1:999", "__NULL__", Duration.ofSeconds(30));
     }
 
     @Test
     public void testDelete() {
-        store.delete(10L);
-        verify(stringRedisTemplate).delete("itsm:ticket:10");
+        store.delete(1L, 10L);
+        verify(stringRedisTemplate).delete("itsm:ticket:1:10");
     }
 
     @Test
-    public void testBuildKey() {
-        assertEquals("itsm:ticket:10", TicketCacheStoreRedisImpl.buildKey(10L));
-        assertEquals("itsm:ticket:0", TicketCacheStoreRedisImpl.buildKey(0L));
+    public void testBuildKey_containsTenant() {
+        // 断言：key 带租户前缀，租户之间不会互相命中 / 互相覆盖
+        assertEquals("itsm:ticket:1:10", TicketCacheStoreRedisImpl.buildKey(1L, 10L));
+        assertEquals("itsm:ticket:2:10", TicketCacheStoreRedisImpl.buildKey(2L, 10L));
+        assertEquals("itsm:ticket:0:0", TicketCacheStoreRedisImpl.buildKey(0L, 0L));
     }
 
 }

@@ -1,6 +1,9 @@
 package cn.iocoder.yudao.module.itsm.service.ticket.cache;
 
+import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
+import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.framework.test.core.ut.BaseMockitoUnitTest;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -8,7 +11,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 
@@ -22,8 +24,14 @@ import static org.mockito.Mockito.mock;
  */
 public class TicketCacheWiringSmokeTest extends BaseMockitoUnitTest {
 
+    @AfterEach
+    public void tearDown() {
+        TenantContextHolder.clear();
+    }
+
     @Test
     public void testGet_loaderWiredBackToService_noCircularDependencyAtUseTime() {
+        TenantContextHolder.setTenantId(1L);
         // 1. 构造 service（缓存存储用内存实现）
         TicketCacheService service = new TicketCacheService();
         TicketCacheStore store = new TicketCacheTest.InMemoryTicketCacheStore();
@@ -40,11 +48,11 @@ public class TicketCacheWiringSmokeTest extends BaseMockitoUnitTest {
                 new StaticListableBeanFactory(Map.of("ticketCacheLoader", loader))
                         .getBeanProvider(TicketCacheLoader.class));
 
-        // 3. 调用：miss → loader.load（无锁代理，直接进 loadThroughLock）→ DB 返回 null → 空值标记
-        cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO result = service.get(999L);
+        // 3. 调用：miss → loader.load（无锁代理，直接进 loadThroughLock）→ DB 返回 null → 空值标记（按租户）
+        TicketDO result = service.get(999L);
 
         assertNull(result);
-        assertEquals(TicketCacheService.NULL_MARKER, store.get(999L));
+        assertEquals(TicketCacheService.NULL_MARKER, store.get(1L, 999L));
     }
 
 }
