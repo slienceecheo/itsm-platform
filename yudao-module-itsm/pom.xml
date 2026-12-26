@@ -30,6 +30,14 @@
             <artifactId>yudao-spring-boot-starter-biz-tenant</artifactId>
         </dependency>
 
+        <!-- 搜索相关：基座 Easy-ES（yudao-spring-boot-starter-elasticsearch），用于 Elasticsearch 搜索分支。
+             默认 gateway.itsm.search.mode=db 时不装配 TicketSearchServiceEsImpl，也不依赖 ES 容器；
+             注意 Easy-ES 的 ES 客户端构造是懒连接，db 模式下只要不触发 ES 请求就不会去连 ES -->
+        <dependency>
+            <groupId>cn.iocoder.boot</groupId>
+            <artifactId>yudao-spring-boot-starter-elasticsearch</artifactId>
+        </dependency>
+
         <!-- 定时任务相关：Quartz JobHandler（SLA 扫描任务） -->
         <dependency>
             <groupId>cn.iocoder.boot</groupId>

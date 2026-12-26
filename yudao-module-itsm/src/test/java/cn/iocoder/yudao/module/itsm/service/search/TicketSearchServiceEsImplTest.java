@@ -1,0 +1,129 @@
+package cn.iocoder.yudao.module.itsm.service.search;
+
+import cn.iocoder.yudao.framework.common.pojo.PageResult;
+import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
+import cn.iocoder.yudao.framework.test.core.ut.BaseMockitoUnitTest;
+import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketSearchReqVO;
+import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
+import cn.iocoder.yudao.module.itsm.dal.es.TicketEsDO;
+import cn.iocoder.yudao.module.itsm.dal.es.TicketEsMapper;
+import org.dromara.easyes.core.biz.EsPageInfo;
+import org.dromara.easyes.core.conditions.select.LambdaEsQueryWrapper;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+
+import java.util.Collections;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * {@link TicketSearchServiceEsImpl} 的单元测试类
+ *
+ * 没有真实 ES：mock {@link TicketEsMapper}，只验证 Service 层的契约——
+ * 分页参数传递、EsPageInfo → PageResult&lt;TicketDO&gt; 转换、空结果处理、ping 的 fail-fast 语义。
+ * ES 查询条件（DSL）的验证在 {@link TicketEsQueryBuilderTest}。
+ */
+public class TicketSearchServiceEsImplTest extends BaseMockitoUnitTest {
+
+    @InjectMocks
+    private TicketSearchServiceEsImpl searchService;
+
+    @Mock
+    private TicketEsMapper ticketEsMapper;
+
+    @AfterEach
+    public void tearDown() {
+        TenantContextHolder.clear();
+    }
+
+    @Test
+    public void testSearch_convertResult() {
+        // mock 数据：ES 返回 1 条
+        TenantContextHolder.setTenantId(1L);
+        TicketEsDO esDO = new TicketEsDO();
+        esDO.setId(10L);
+        esDO.setTicketNo("T202612260001");
+        esDO.setTitle("登录失败");
+        esDO.setContent("SSO 登录页白屏");
+        esDO.setStatus(1);
+        esDO.setPriority(2);
+        EsPageInfo<TicketEsDO> page = new EsPageInfo<>(List.of(esDO));
+        page.setTotal(1L);
+        when(ticketEsMapper.pageQuery(any(), anyInt(), anyInt())).thenReturn(page);
+        // 准备参数
+        TicketSearchReqVO reqVO = new TicketSearchReqVO();
+        reqVO.setKeyword("登录");
+        reqVO.setPageNo(1);
+        reqVO.setPageSize(10);
+        // 调用
+        PageResult<TicketDO> result = searchService.search(reqVO);
+        // 断言：EsPageInfo → PageResult<TicketDO> 转换正确
+        assertEquals(1L, result.getTotal());
+        assertEquals(1, result.getList().size());
+        TicketDO ticket = result.getList().get(0);
+        assertEquals(10L, ticket.getId());
+        assertEquals("T202612260001", ticket.getTicketNo());
+        assertEquals("登录失败", ticket.getTitle());
+        assertEquals("SSO 登录页白屏", ticket.getContent());
+        assertEquals(1, ticket.getStatus());
+        assertEquals(2, ticket.getPriority());
+        // 断言：分页参数正确透传
+        verify(ticketEsMapper).pageQuery(any(), org.mockito.ArgumentMatchers.eq(1),
+                org.mockito.ArgumentMatchers.eq(10));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSearch_pageSizeCappedAt200() {
+        when(ticketEsMapper.pageQuery(any(), anyInt(), anyInt())).thenReturn(new EsPageInfo<>(Collections.emptyList()));
+        TicketSearchReqVO reqVO = new TicketSearchReqVO();
+        reqVO.setPageNo(1);
+        reqVO.setPageSize(500);
+        searchService.search(reqVO);
+        ArgumentCaptor<Integer> sizeCaptor = ArgumentCaptor.forClass(Integer.class);
+        verify(ticketEsMapper).pageQuery(any(), anyInt(), sizeCaptor.capture());
+        assertEquals(200, sizeCaptor.getValue());
+    }
+
+    @Test
+    public void testSearch_nullPageReturnsEmpty() {
+        when(ticketEsMapper.pageQuery(any(), anyInt(), anyInt())).thenReturn(null);
+        PageResult<TicketDO> result = searchService.search(new TicketSearchReqVO());
+        assertEquals(0L, result.getTotal());
+        assertTrue(result.getList().isEmpty());
+    }
+
+    // ========== ping（fail fast 探测） ==========
+
+    @Test
+    public void testPing_esReachable() {
+        when(ticketEsMapper.existsIndex(anyString())).thenReturn(true);
+        assertTrue(searchService.ping());
+    }
+
+    @Test
+    public void testPing_indexNotExistsStillReachable() {
+        // 索引不存在（首次启动）但 ES 可达：existsIndex 返回 false 不抛异常 → 视为可达
+        when(ticketEsMapper.existsIndex("itsm_ticket")).thenReturn(false);
+        assertTrue(searchService.ping());
+    }
+
+    @Test
+    public void testPing_esUnreachable() {
+        when(ticketEsMapper.existsIndex(anyString())).thenThrow(new RuntimeException("Connection refused"));
+        assertFalse(searchService.ping());
+    }
+
+}
