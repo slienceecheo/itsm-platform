@@ -1,6 +1,8 @@
 package cn.iocoder.yudao.module.itsm.service.ticket;
 
+import cn.iocoder.yudao.framework.common.enums.UserTypeEnum;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
+import cn.iocoder.yudao.framework.security.core.LoginUser;
 import cn.iocoder.yudao.framework.test.core.ut.BaseDbUnitTest;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketCreateReqVO;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketPageReqVO;
@@ -11,9 +13,13 @@ import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.Import;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -26,6 +32,7 @@ import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATU
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@link TicketServiceImpl} 的单元测试类
@@ -214,6 +221,34 @@ public class TicketServiceTest extends BaseDbUnitTest {
         ticketService.updateTicketStatus(ticket.getId(), TicketStatusEnum.NEW, TicketStatusEnum.PROCESSING);
         // 断言
         assertEquals(TicketStatusEnum.PROCESSING.getStatus(), ticketMapper.selectById(ticket.getId()).getStatus());
+    }
+
+    @Test
+    public void testUpdateTicketStatus_refreshAuditFields() {
+        // mock 数据：新建状态；显式写入旧的 update_time / updater（非空，insertFill 不会覆盖）
+        TicketDO ticket = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        LocalDateTime oldTime = LocalDateTime.of(2020, 1, 1, 0, 0);
+        TicketDO updateObj = new TicketDO().setId(ticket.getId());
+        updateObj.setUpdateTime(oldTime);
+        updateObj.setUpdater("old");
+        ticketMapper.updateById(updateObj);
+        // mock 登录用户：DefaultDBFieldHandler.updateFill 只有在有登录用户时才填充 updater
+        LoginUser loginUser = new LoginUser();
+        loginUser.setId(77L);
+        loginUser.setUserType(UserTypeEnum.ADMIN.getValue());
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(loginUser, null, Collections.emptyList()));
+        try {
+            // 调用：CAS 更新状态
+            ticketService.updateTicketStatus(ticket.getId(), TicketStatusEnum.NEW, TicketStatusEnum.PROCESSING);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        // 断言：状态更新成功，且审计字段 update_time / updater 被刷新
+        TicketDO updated = ticketMapper.selectById(ticket.getId());
+        assertEquals(TicketStatusEnum.PROCESSING.getStatus(), updated.getStatus());
+        assertEquals("77", updated.getUpdater());
+        assertTrue(updated.getUpdateTime().isAfter(oldTime));
     }
 
     @Test

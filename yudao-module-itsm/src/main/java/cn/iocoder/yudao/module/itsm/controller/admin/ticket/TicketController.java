@@ -43,7 +43,7 @@ public class TicketController {
     @Operation(summary = "创建工单")
     @PreAuthorize("@ss.hasPermission('itsm:ticket:create')")
     // 防重复提交：使用基座的 @Idempotent（不自己写 SETNX）。
-    // keyResolver 用「用户级」（方法 + 参数 + userId），避免 A 用户提交后把 B 用户同样内容的工单挡住；
+    // keyResolver 用「用户级」（方法 + 参数 + userId + userType），避免 A 用户提交后把 B 用户同样内容的工单挡住；
     // 同一用户 5 秒内提交完全相同的工单会被拒绝。
     @Idempotent(timeout = 5, keyResolver = UserIdempotentKeyResolver.class,
             message = "工单正在提交中，请勿重复操作")

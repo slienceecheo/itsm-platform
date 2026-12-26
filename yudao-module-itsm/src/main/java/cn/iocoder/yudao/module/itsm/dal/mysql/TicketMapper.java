@@ -18,16 +18,19 @@ public interface TicketMapper extends BaseMapperX<TicketDO> {
     /**
      * CAS 条件更新状态：只有当前状态等于 fromStatus 时才更新为 toStatus
      *
+     * 注意：必须用「实体」形式 update(entity, wrapper)，不能 update(null, wrapper) + wrapper.set(...)——
+     * MyBatis-Plus 只在实体参数非空时才触发 MetaObjectHandler.updateFill（刷新 update_time / updater 审计字段）。
+     * 参考基座 BpmOALeaveMapper#updateByIdAndStatus、NotifyMessageMapper#updateReadByIdsAndUserIdAndUserType
+     *
      * @param id         工单编号
      * @param fromStatus 原状态（CAS 比较值）
      * @param toStatus   新状态
      * @return 更新行数；0 表示当前状态不是 fromStatus（并发已变更）或工单不存在
      */
     default int updateStatus(Long id, Integer fromStatus, Integer toStatus) {
-        return update(null, new LambdaUpdateWrapper<TicketDO>()
+        return update(new TicketDO().setStatus(toStatus), new LambdaUpdateWrapper<TicketDO>()
                 .eq(TicketDO::getId, id)
-                .eq(TicketDO::getStatus, fromStatus)
-                .set(TicketDO::getStatus, toStatus));
+                .eq(TicketDO::getStatus, fromStatus));
     }
 
 }

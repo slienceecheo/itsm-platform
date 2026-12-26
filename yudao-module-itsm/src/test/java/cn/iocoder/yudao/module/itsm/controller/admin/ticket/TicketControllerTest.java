@@ -1,5 +1,6 @@
 package cn.iocoder.yudao.module.itsm.controller.admin.ticket;
 
+import cn.iocoder.yudao.framework.common.enums.UserTypeEnum;
 import cn.iocoder.yudao.framework.common.pojo.CommonResult;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
 import cn.iocoder.yudao.framework.idempotent.core.annotation.Idempotent;
@@ -36,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -200,19 +202,23 @@ public class TicketControllerTest extends BaseMockitoUnitTest {
 
     @Test
     public void testUpdateTicketStatus_convertEnum() {
-        // 准备参数：全部 5 个状态值都能被转换
+        // 准备参数：全部 5 个状态值都会被转换（循环内每次调用 Controller，逐次校验）
         TicketUpdateStatusReqVO reqVO = new TicketUpdateStatusReqVO();
         for (TicketStatusEnum status : TicketStatusEnum.values()) {
             reqVO.setId(10L).setFrom(TicketStatusEnum.NEW.getStatus()).setTo(status.getStatus());
+            // 调用
+            ticketController.updateTicketStatus(reqVO);
         }
-        // 调用（只断言不抛异常，且最后一次调用参数正确）
-        ticketController.updateTicketStatus(reqVO);
+        // 断言：Controller 被调用 5 次，Integer 都被正确转换为对应枚举
         ArgumentCaptor<TicketStatusEnum> fromCaptor = ArgumentCaptor.forClass(TicketStatusEnum.class);
         ArgumentCaptor<TicketStatusEnum> toCaptor = ArgumentCaptor.forClass(TicketStatusEnum.class);
-        verify(ticketService, org.mockito.Mockito.atLeastOnce())
+        verify(ticketService, times(TicketStatusEnum.values().length))
                 .updateTicketStatus(eq(10L), fromCaptor.capture(), toCaptor.capture());
-        assertEquals(TicketStatusEnum.NEW, fromCaptor.getValue());
-        assertEquals(TicketStatusEnum.CLOSED, toCaptor.getValue());
+        assertEquals(TicketStatusEnum.values().length, fromCaptor.getAllValues().size());
+        for (int i = 0; i < TicketStatusEnum.values().length; i++) {
+            assertEquals(TicketStatusEnum.NEW, fromCaptor.getAllValues().get(i));
+            assertEquals(TicketStatusEnum.values()[i], toCaptor.getAllValues().get(i));
+        }
     }
 
     // ========== 工具方法 ==========
@@ -220,7 +226,7 @@ public class TicketControllerTest extends BaseMockitoUnitTest {
     private static void login(Long userId, Long deptId) {
         LoginUser loginUser = new LoginUser();
         loginUser.setId(userId);
-        loginUser.setUserType(2);
+        loginUser.setUserType(UserTypeEnum.ADMIN.getValue());
         loginUser.setInfo(Map.of(LoginUser.INFO_KEY_DEPT_ID, String.valueOf(deptId)));
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(loginUser, null, Collections.emptyList()));
