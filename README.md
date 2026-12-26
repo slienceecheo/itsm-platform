@@ -190,7 +190,7 @@ java -jar yudao-server/target/yudao-server.jar          # 或 IDE 运行 YudaoSe
 >
 > ⚠️ **分派节点的候选人是「发起人所在部门的第 1 级负责人」**（BPMN `candidateStrategy=37`）。所以：
 > - 用 `yuanma`（部门 106，负责人就是自己）→ 分派任务归自己，单账号可以走完整个流程；
-> - 用 `admin`（部门 103，负责人是用户 104）→ 分派任务归用户 104，而用户 104 只有普通角色 2、没有 `itsm:ticket:update`，admin 调 `/assign` 会 403。要么换 `yuanma`，要么演示前临时执行 `UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;`（并给用户 104 授权 ITSM 菜单，才能让它当处理人）。
+> - 用 `admin`（部门 103，负责人是用户 104）→ 分派任务归用户 104（`assign` 任务的 assignee = 104）。admin 有 `itsm:ticket:update` 权限，所以 `@PreAuthorize` 会放行，但 Flowable 审批人校验（`validateTask`）发现任务处理人不是 admin → 返回业务错误码 `1_009_005_001`（`TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`，`msg` = 「操作失败，原因：该任务的审批人不是你」；HTTP 仍是 200，见 [`docs/itsm-api.md` 开头](docs/itsm-api.md)的「HTTP 状态永远是 200」）；换成用户 104 来调则因它只有普通角色 2、没有 `itsm:ticket:update`，返回 `code = 403`（「没有该操作权限」）。要么换 `yuanma`，要么演示前临时执行 `UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;`（若要让用户 104 当处理人，还需给角色 2 授权 ITSM 菜单 / `itsm:ticket:update`）。
 >
 > 想让「普通角色」也能看到 / 操作 ITSM，需要给角色 2 授权：`system_role_menu` 里加 `role_id=2, tenant_id=1, menu_id in (26000..26016)`（基座「角色管理 → 分配菜单」界面勾选即可）。注意普通角色 `data_scope=2`（仅本人）只能看到自己提交 / 处理的工单，而报表是租户级全量（见[关键设计决策](#关键设计决策)第 7 条）。
 
@@ -247,12 +247,12 @@ curl -s "$BASE/itsm/ticket/report/summary" "${H[@]}"
 curl -s -o report.xls "$BASE/itsm/ticket/report/export" "${H[@]}"
 ```
 
-用 admin（`test1`）走也可以，但**分派那一步会 403**：admin 的部门是 103，103 的负责人是用户 104（只有普通角色 2，没有 `itsm:ticket:update`），所以 `assign` 任务落在 104 身上。要么改用 `test103`（上面这组），要么先把 `system_dept` 里 103 的负责人临时改成 1（仅演示环境）：
+用 admin（`test1`）走也可以，但**分派那一步会失败**：admin 的部门是 103，103 的负责人是用户 104（只有普通角色 2，没有 `itsm:ticket:update`），所以 `assign` 任务落在 104 身上。admin 自己有权限、请求能通过 `@PreAuthorize`，但 Flowable 任务审批人校验（`validateTask`）会拒绝 → 返回业务错误码 `1_009_005_001`（`TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`，「操作失败，原因：该任务的审批人不是你」，HTTP 仍是 200）。要么改用 `test103`（上面这组），要么先把 `system_dept` 里 103 的负责人临时改成 1（仅演示环境）：
 ```sql
 UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 ```
 
-- 站内信：分派后处理人 100 会收到 `itsm_ticket_assigned` 站内信（基座接口 `GET /admin-api/system/notify-message/my-page`）；
+- 站内信：分派后处理人 103 会收到 `itsm_ticket_assigned` 站内信（示例第 4 步 `assigneeId: 103`；基座接口 `GET /admin-api/system/notify-message/my-page`）；
 - SLA 扫描：`infra_job` 里的 `slaScanJob` 每分钟跑一次（`0 */1 * * * ?`），也可在「基础设施 → 定时任务」手动触发一次，或调用 `PUT /admin-api/infra/job/trigger?id=<jobId>`（权限 `infra:job:trigger`，admin 有全部菜单）；
 - 权限校验：`GET /admin-api/system/auth/get-permission-info` 会返回 ITSM 菜单树（`ITSM 工单 / 工单管理 / 报表 / SLA 规则`）。
 

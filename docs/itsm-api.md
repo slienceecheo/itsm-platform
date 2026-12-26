@@ -4,6 +4,11 @@
 > 服务默认端口 `48080`，本地直连示例：`http://127.0.0.1:48080/admin-api/...`。
 >
 > - 统一响应：`CommonResult<T>` = `{ "code": 0, "data": ..., "msg": "" }`；`code != 0` 为业务错误（错误码见 `yudao-module-itsm` 的 `ErrorCodeConstants`，段 `1-070-000-000` / `1-070-001-000`）。
+> - **HTTP 状态永远是 200**：基座 `GlobalExceptionHandler`（`@RestControllerAdvice`）把 `ServiceException` / `AccessDeniedException` 都翻译成 `CommonResult` JSON，不设置 HTTP 状态码；安全过滤器里的 `AccessDeniedHandlerImpl` / `AuthenticationEntryPointImpl` 也只 `writeJSON` 响应体。**判断成功与否只看 `code`，不要看 HTTP 状态**。
+> - 两类「没权限 / 不能操作」的响应（都写在 `code` 里）：
+>   - 缺 `@PreAuthorize` 权限字符串（`@ss.hasPermission(...)` 返回 false → 抛 `AccessDeniedException`）→ `{ "code": 403, "msg": "没有该操作权限" }`（`GlobalErrorCodeConstants.FORBIDDEN`）；
+>   - Flowable 任务审批人校验失败（`validateTask` 抛 `ServiceException`）→ `{ "code": 1009005001, "msg": "操作失败，原因：该任务的审批人不是你" }`（`TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`，文档里写作 `1_009_005_001`）。
+> - 未登录 / token 无效：`{ "code": 401, "msg": "账号未登录" }`（走 `AuthenticationEntryPointImpl` 或过滤器，HTTP 仍是 200）。
 > - 鉴权：请求头 `Authorization: Bearer <accessToken>` + `tenant-id: 1`（基座登录接口签发；见文末「本地调试怎么拿 token」）。
 > - 权限：每个接口标注的 `@PreAuthorize("@ss.hasPermission('...')")`；7 个权限字符串由 `sql/mysql/itsm.sql` 的菜单种子数据提供，租户 1 的 `super_admin`（role_id=1）已授权。
 > - 分页：`PageParam` 的查询参数 `pageNo`（默认 1，≥1）、`pageSize`（默认 10，1~200）；返回 `PageResult<T>` = `{ "list": [...], "total": n }`。
@@ -62,7 +67,7 @@
 网关驳回条件 `PROCESS_OUTCOME == 'REJECTED'` 回 `handle`，默认连线验收通过。
 应用启动时 `TicketFlowDefinitionInitializer` 会按租户幂等部署这个流程定义（`bpm_process_definition_info` 里没有活跃 `itsm_ticket_flow` 时部署，不依赖 SQL）。
 
-**谁可以操作**：6 个流转接口统一挂 `itsm:ticket:update` 权限；真正的角色限制在 Flowable 任务审批人校验（基座 `BpmTaskQueryService#validateTask`：任务 `assignee` 不是当前用户就抛 `TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`）。工单表的 `assignee_id` 与 Flowable 任务处理人同步（分派时写入）。
+**谁可以操作**：6 个流转接口统一挂 `itsm:ticket:update` 权限；权限校验通过后，真正的角色限制在 Flowable 任务审批人校验（基座 `BpmTaskQueryService#validateTask`：`assign` 节点的任务 `assignee` 不是当前用户，就抛 `ServiceException(TASK_OPERATE_FAIL_ASSIGN_NOT_SELF)` → 响应 `code = 1_009_005_001`，`msg = "操作失败，原因：该任务的审批人不是你"`。**注意这不是 HTTP 403**，基座把 `ServiceException` 翻译成 HTTP 200 + `CommonResult`，见开头「HTTP 状态永远是 200」）。工单表的 `assignee_id` 与 Flowable 任务处理人同步（分派时写入）。
 
 ---
 
@@ -137,9 +142,9 @@
 
 | # | 路径 | 请求体 | 说明 | 错误码 |
 |---|---|---|---|---|
-| 2.1 | `POST /admin-api/itsm/ticket/assign` | `TicketAssignReqVO`: `{ "id": long, "assigneeId": long }` | 分派：当前用户必须是 `assign` 待办的处理人（发起人部门负责人）；校验 `assigneeId` 存在且启用；写 `assignee_id`、清 `accepted_time`；发 `ticket_assigned` 通知处理人 | `1_070_000_000` 工单不存在、`1_070_000_004` 未启动流程、`1_070_000_005` 当前没有「分派」任务、`1_070_000_007` 处理人无效、基座 `TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`（不是分派任务的处理人） |
+| 2.1 | `POST /admin-api/itsm/ticket/assign` | `TicketAssignReqVO`: `{ "id": long, "assigneeId": long }` | 分派：当前用户必须是 `assign` 待办的处理人（发起人部门负责人）；校验 `assigneeId` 存在且启用；写 `assignee_id`、清 `accepted_time`；发 `ticket_assigned` 通知处理人 | `1_070_000_000` 工单不存在、`1_070_000_004` 未启动流程、`1_070_000_005` 当前没有「分派」任务、`1_070_000_007` 处理人无效、`1_009_005_001`（`TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`，不是分派任务的处理人）、`403`（缺 `itsm:ticket:update` 权限） |
 | 2.2 | `POST /admin-api/itsm/ticket/accept` | `TicketTaskReqVO`: `{ "id": long }` | **接单**：1 已分配 → 2 处理中，写 `accepted_time`；**不推进 Flowable**；`assignee_id` 非空时只有被分派人可接单；CAS 条件更新 | `1_070_000_000`、`1_070_000_006` 只有被分派的处理人可以接单、`1_070_000_001` 状态已变更 |
-| 2.3 | `POST /admin-api/itsm/ticket/complete` | `TicketTaskReqVO`: `{ "id": long }` | 处理完成：当前用户必须是 `handle` 待办的处理人；审批通过 `handle` 任务 → `accept` 任务创建 → 监听器投影 `3 待验收`；随后写 `resolved_time`（SLA 停表） | `1_070_000_000`、`1_070_000_004`、`1_070_000_005` 当前没有「处理」任务、基座 `TASK_OPERATE_FAIL_ASSIGN_NOT_SELF` |
+| 2.3 | `POST /admin-api/itsm/ticket/complete` | `TicketTaskReqVO`: `{ "id": long }` | 处理完成：当前用户必须是 `handle` 待办的处理人；审批通过 `handle` 任务 → `accept` 任务创建 → 监听器投影 `3 待验收`；随后写 `resolved_time`（SLA 停表） | `1_070_000_000`、`1_070_000_004`、`1_070_000_005` 当前没有「处理」任务、`1_009_005_001`（`TASK_OPERATE_FAIL_ASSIGN_NOT_SELF`，不是处理任务的处理人）、`403`（缺权限） |
 | 2.4 | `POST /admin-api/itsm/ticket/acceptance` | `TicketTaskReqVO`: `{ "id": long }` | **验收通过**：当前用户必须是 `accept` 待办的处理人（提交人自己）；显式写流程变量 `PROCESS_OUTCOME = APPROVED` → 流程结束 → 监听器置 `4 已关闭` 并写 `closed_time` | `1_070_000_000`、`1_070_000_004`、`1_070_000_005` 当前没有「验收」任务、基座任务审批人校验 |
 | 2.5 | `POST /admin-api/itsm/ticket/reject-acceptance` | `TicketRejectReqVO`: `{ "id": long, "reason": string }`（`reason` 必填，≤512） | 验收驳回：提交人验收不通过 → 退回 `handle` 节点 → 监听器投影 `2 处理中`；清 `resolved_time`（SLA 恢复计时）；发 `ticket_rejected` 通知处理人 | 同上 + 参数校验 `reason` 不能为空 |
 | 2.6 | `POST /admin-api/itsm/ticket/reject-assignment` | `TicketRejectReqVO`: `{ "id": long, "reason": string }` | 处理人退回分派节点：当前用户必须是 `handle` 待办处理人 → 退回 `assign` 节点 → 监听器投影 `1 已分配`；清 `assignee_id` 与 `accepted_time`；发 `ticket_rejected` 通知提交人（`assignee_id` 已清空） | 同上 |
@@ -284,7 +289,7 @@ curl -s "$BASE/itsm/ticket/search?keyword=登录&status=4" "${H1[@]}"
 curl -s "$BASE/itsm/ticket/report/summary" "${H1[@]}"
 ```
 
-> 用 `admin`（`test1`）走会在第 3 步 403：admin 的部门 103 的负责人是用户 104（普通角色 2，没有 `itsm:ticket:update`），分派任务落在 104 身上。这也是为什么示例改用 `yuanma`（部门 106，负责人 = 自己）。
+> 用 `admin`（`test1`）走会在第 3 步失败：admin 的部门 103 的负责人是用户 104（普通角色 2，没有 `itsm:ticket:update`），分派任务落在 104 身上。admin 自己权限够（过得了 `@PreAuthorize`），但 Flowable 任务审批人校验 `validateTask` 会抛 `TASK_OPERATE_FAIL_ASSIGN_NOT_SELF` → 返回业务错误码 `1_009_005_001`（HTTP 200，`msg` = 「操作失败，原因：该任务的审批人不是你」）；换成用户 104 调则是 `code = 403`（缺 `itsm:ticket:update`）。这也是为什么示例改用 `yuanma`（部门 106，负责人 = 自己）。
 
 > 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（本机 Docker 未运行、Redis 未启动，无法起 yudao-server）；
 > 接口路径、参数、权限来自 Controller / VO 源码，SQL 与状态投影逻辑由 395 个单测 + H2 集成测试验证；请以实际运行为准，发现不符请提 issue。
