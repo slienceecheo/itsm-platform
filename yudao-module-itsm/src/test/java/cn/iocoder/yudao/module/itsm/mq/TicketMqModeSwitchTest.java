@@ -203,6 +203,17 @@ public class TicketMqModeSwitchTest {
     // ========== 非法值 ==========
 
     @Test
+    public void testModeBlank_failsFastWithClearMessage() {
+        // 配置项存在但值为空字符串：@ConditionalOnProperty 不会走 matchIfMissing，校验器必须在启动期给出明确提示
+        baseRunner().withPropertyValues("gateway.itsm.mq.mode=").run(context -> {
+            assertNotNull(context.getStartupFailure(), "空白模式值必须启动失败");
+            Throwable failure = context.getStartupFailure();
+            assertTrue(hasCauseWithMessage(failure, "gateway.itsm.mq.mode"), "失败信息应包含配置项名，实际：" + failure);
+            assertTrue(hasCauseWithMessage(failure, "rabbitmq"), "失败信息应提示合法值，实际：" + failure);
+        });
+    }
+
+    @Test
     public void testModeInvalid_failsFastWithClearMessage() {
         baseRunner().withPropertyValues("gateway.itsm.mq.mode=kafka").run(context -> {
             assertNotNull(context.getStartupFailure(), "非法模式值必须启动失败");

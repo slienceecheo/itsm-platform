@@ -234,6 +234,19 @@ public class ItsmTicketDataPermissionRuleTest extends BaseMockitoUnitTest {
     }
 
     @Test
+    public void testIsVisible_self_nullUserId_notGranted() {
+        // 与 SQL 分支 buildUserColumnExpression 对齐：登录用户编号为 null 时，「我的」维度不授权
+        try (MockedStatic<SecurityFrameworkUtils> securityMock = mockStatic(SecurityFrameworkUtils.class)) {
+            securityMock.when(SecurityFrameworkUtils::getLoginUser).thenReturn(adminLoginUser(null));
+            when(permissionApi.getDeptDataPermission(same(null)))
+                    .thenReturn(new DeptDataPermissionRespDTO().setSelf(true));
+            // 调用 + 断言：工单 reporterId / assigneeId 也是 null 时也不能因 Objects.equals(null, null) 放行
+            assertFalse(rule.isVisible(buildTicket(null, null, null)));
+            assertFalse(rule.isVisible(buildTicket(1L, 100L, 200L)));
+        }
+    }
+
+    @Test
     public void testIsVisible_dept() {
         try (MockedStatic<SecurityFrameworkUtils> securityMock = mockStatic(SecurityFrameworkUtils.class)) {
             securityMock.when(SecurityFrameworkUtils::getLoginUser).thenReturn(adminLoginUser(1L));

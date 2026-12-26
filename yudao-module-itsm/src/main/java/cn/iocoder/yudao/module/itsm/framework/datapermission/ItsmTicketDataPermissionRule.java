@@ -167,10 +167,12 @@ public class ItsmTicketDataPermissionRule implements DataPermissionRule {
         if (Boolean.TRUE.equals(scope.getAll())) {
             return true;
         }
-        // 「我的」：我提交的 OR 我处理的
-        if (Boolean.TRUE.equals(scope.getSelf())
-                && (Objects.equals(ticket.getReporterId(), loginUser.getId())
-                || Objects.equals(ticket.getAssigneeId(), loginUser.getId()))) {
+        // 「我的」：我提交的 OR 我处理的；与 SQL 分支 buildUserColumnExpression 保持同一守卫：
+        // 没有登录用户编号时不授予「我的」可见性
+        Long userId = loginUser.getId();
+        if (Boolean.TRUE.equals(scope.getSelf()) && userId != null
+                && (Objects.equals(ticket.getReporterId(), userId)
+                || Objects.equals(ticket.getAssigneeId(), userId))) {
             return true;
         }
         // 「我部门」：建单时快照的部门在可见部门树内（IN 条件不会命中 null，这里同样按不可见处理）

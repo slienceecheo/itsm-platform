@@ -33,6 +33,7 @@ import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.task.api.Task;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -76,6 +77,10 @@ public class TicketServiceImpl implements TicketService {
      * 工单号序号上限（4 位数字）
      */
     private static final int TICKET_NO_SEQ_MAX = 9999;
+    /**
+     * 工单号并发冲突时的最大插入尝试次数（含首次）
+     */
+    static final int TICKET_NO_INSERT_MAX_ATTEMPTS = 3;
     /**
      * SLA 状态：正常
      */
@@ -145,9 +150,13 @@ public class TicketServiceImpl implements TicketService {
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
         // 1. 插入工单
         TicketDO ticket = BeanUtils.toBean(createReqVO, TicketDO.class);
+        // 创建时忽略 assigneeId：Flowable 的 handle 节点是「审批人自选」(candidateStrategy=34)，
+        // 只有 assign 时通过 nextAssignees 才会分给处理人。若创建时把 assigneeId 落库，会出现
+        // 「状态 1 已分配 + 工单表有处理人，但 handle 任务无处理人」的半坏状态（接单能过、处理完不成）。
+        // 处理人必须通过 POST /itsm/ticket/assign 分派，字段保留仅为向后兼容。
+        ticket.setAssigneeId(null);
         LocalDateTime createTime = LocalDateTime.now();
         ticket.setCreateTime(createTime);
-        ticket.setTicketNo(generateTicketNo());
         ticket.setStatus(TicketStatusEnum.NEW.getStatus());
         ticket.setReporterId(reporterId);
         ticket.setReporterDeptId(reporterDeptId);
@@ -155,7 +164,7 @@ public class TicketServiceImpl implements TicketService {
         // SLA 截止时间：按 (分类 + 优先级) 匹配 SLA 规则，sla_due_time = 建单时间 + duration_minutes；
         // 没有匹配规则（或规则时限非法）时保持 null，表示这张工单没有 SLA，扫描不会处理它（设计文档 §6.4）
         ticket.setSlaDueTime(slaService.calculateSlaDueTime(ticket.getCategoryId(), ticket.getPriority(), createTime));
-        ticketMapper.insert(ticket);
+        insertTicketWithTicketNoRetry(ticket);
         // 2. 启动 Flowable 流程实例，回写 processInstanceId（同一事务：发起失败则整单回滚）
         //    注意：启动时会同步触发 assign 节点的 TASK_CREATED，此时 processInstanceId 还没回写，
         //    TicketFlowListener 用流程实例的 businessKey（= 工单编号）兜底查工单并投影为「已分配」。
@@ -551,12 +560,55 @@ public class TicketServiceImpl implements TicketService {
     }
 
     /**
+     * 插入工单：ticketNo 并发冲突（uk_ticket_no）时重新生成并重试，最多 {@link #TICKET_NO_INSERT_MAX_ATTEMPTS} 次
+     *
+     * <p>为什么可以捕获 {@link DuplicateKeyException} 后在同一个事务里重试：
+     * <ul>
+     *     <li>并发窗口：两个请求各自读到同一个最大号（或跨租户各自读到相同前缀）→ 生成相同 ticketNo；</li>
+     *     <li>第一个插入成功但未提交，第二个插入在唯一索引上等待行锁；第一个提交后第二个收到唯一键冲突
+     *         （MySQL 1062 / H2 23505，Spring 统一翻译为 {@link DuplicateKeyException}）。</li>
+     * </ul>
+     * 关键点：冲突发生在「先读后插，读时不加锁」（普通 SELECT，不是 SELECT ... FOR UPDATE），
+     * MySQL InnoDB（含默认 REPEATABLE_READ：快照在事务内第一次一致性读时建立，唯一键冲突检查走当前读）
+     * 与 H2 的 READ COMMITTED 下，第二个事务的下一条普通 SELECT 都会读到已提交的新行，
+     * 因此重试时 {@link #generateTicketNo()} 能拿到更大的序号。异常在方法内部被捕获，不会穿过
+     * {@code @Transactional} 代理，事务不会被标记 rollback-only；唯一键冲突只回滚当前语句，不中止事务。
+     * H2 的 MVStore 唯一索引冲突同样只让当前语句失败、事务可继续。
+     *
+     * <p>注意：若未来把 {@code createTicket} 改为 MySQL SERIALIZABLE 隔离级别、或给 {@code generateTicketNo}
+     * 的查询加了 FOR UPDATE，这里会变成死锁/等待而不是冲突，需要重新评估。流程启动
+     * （{@link TicketFlowService#startFlow}）在插入成功之后才执行，因此重试不会重复启动流程。
+     *
+     * @param ticket 已填好全部字段、尚不含 ticketNo 的工单（成功后被写入 id）
+     */
+    private void insertTicketWithTicketNoRetry(TicketDO ticket) {
+        for (int attempt = 1; ; attempt++) {
+            ticket.setTicketNo(generateTicketNo());
+            try {
+                ticketMapper.insert(ticket);
+                return;
+            } catch (DuplicateKeyException ex) {
+                if (attempt >= TICKET_NO_INSERT_MAX_ATTEMPTS) {
+                    log.error("[insertTicketWithTicketNoRetry][工单号({}) 连续 {} 次冲突，放弃]",
+                            ticket.getTicketNo(), attempt, ex);
+                    throw ex;
+                }
+                log.warn("[insertTicketWithTicketNoRetry][工单号({}) 冲突（第 {} 次尝试），重新生成后重试：{}]",
+                        ticket.getTicketNo(), attempt, ex.getMessage());
+                // MyBatis-Plus insert 会把自增/雪花 id 回填到实体上；冲突时没有真正插入，清掉避免重试带脏 id
+                ticket.setId(null);
+            }
+        }
+    }
+
+    /**
      * 生成工单号：T{yyyyMMdd}{4 位序号}
      *
      * 实现说明：取当日已有工单号的最大值 + 1（不依赖 Redis）。
      * 1. 查询时忽略租户：uk_ticket_no 是「工单号」单列唯一索引（设计 §5.1），跨租户也不能重号；
-     * 2. 已知风险：并发创建时可能生成相同工单号，由 uk_ticket_no 唯一索引兜底（插入失败 → 事务回滚）；
-     *    后续可改用 Redis INCR 或数据库序列表消除冲突。
+     * 2. 并发创建可能生成相同工单号：由 {@link #insertTicketWithTicketNoRetry} 捕获
+     *    {@code DuplicateKeyException} 后重新取最大号 + 1 重试，最多 3 次，仍冲突才抛错让事务回滚
+     *    （不会重号，也不会静默丢单）。
      */
     private String generateTicketNo() {
         String prefix = "T" + LocalDate.now().format(TICKET_NO_DATE_FORMATTER);

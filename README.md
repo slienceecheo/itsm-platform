@@ -256,7 +256,7 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 - SLA 扫描：`infra_job` 里的 `slaScanJob` 每分钟跑一次（`0 */1 * * * ?`），也可在「基础设施 → 定时任务」手动触发一次，或调用 `PUT /admin-api/infra/job/trigger?id=<jobId>`（权限 `infra:job:trigger`，admin 有全部菜单）；
 - 权限校验：`GET /admin-api/system/auth/get-permission-info` 会返回 ITSM 菜单树（`ITSM 工单 / 工单管理 / 报表 / SLA 规则`）。
 
-> ⚠️ 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（Docker 未运行、本机 Redis 未启动，起不了 yudao-server）；接口路径与权限来自 Controller 源码，SQL 在真实 MySQL 8.4 验证过，状态投影 / SLA / 缓存 / 权限由 395 个测试（含 Flowable 真引擎 H2 集成）验证。第一次跑如有不符请以实际为准。
+> ⚠️ 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（Docker 未运行、本机 Redis 未启动，起不了 yudao-server）；接口路径与权限来自 Controller 源码，SQL 在真实 MySQL 8.4 验证过，状态投影 / SLA / 缓存 / 权限由 403 个测试（含 Flowable 真引擎 H2 集成）验证。第一次跑如有不符请以实际为准。
 
 ---
 
@@ -284,9 +284,9 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 | SSE 实时推送 | **未做**（可选） | 基座有 `SseController` / `SseSenderApi` | 未接入，通知只落站内信 |
 | 限流 | **未用** | 基座 `@RateLimiter` 可用 | 没有接口标注 `@RateLimiter`（设计文档 §6.8.3 写的是「标一个即可」，本轮只做了 `@Idempotent`，见已知限制） |
 
-**基座改动清单**（相对基座 `4c46416`）：`pom.xml`（+2 行模块声明）、`yudao-server/pom.xml`（+6 行 itsm 依赖）、`.gitignore`（+2 行 `.flattened-pom.xml`）。**新增文件**：`yudao-module-itsm/`（全部自研，79 个主类 / 42 个测试类）、`sql/mysql/itsm.sql`、`docker-compose.yml`、`README.md`、`docs/itsm-api.md`。**没有任何一行基座 Java 源码 / 配置文件被修改**。
+**基座改动清单**（相对基座 `4c46416`）：`pom.xml`（+2 行模块声明）、`yudao-server/pom.xml`（+6 行 itsm 依赖）、`.gitignore`（+2 行 `.flattened-pom.xml`）。**新增文件**：`yudao-module-itsm/`（全部自研，79 个主类 / 43 个测试类）、`sql/mysql/itsm.sql`、`docker-compose.yml`、`README.md`、`docs/itsm-api.md`。**没有任何一行基座 Java 源码 / 配置文件被修改**。
 
-**自研规模**：`yudao-module-itsm` 主代码 79 个 `.java`（约 6800 行，含注释），测试 42 个类、395 个用例。
+**自研规模**：`yudao-module-itsm` 主代码 79 个 `.java`（约 6800 行，含注释），测试 43 个类、403 个用例。
 
 ---
 
@@ -303,10 +303,10 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 
 | 场景 | 行为 | 守护 |
 |---|---|---|
-| `search.mode` 配成 `db` / `elasticsearch` 以外的值（含 `DB` 大写） | 启动失败，异常信息含非法值与合法值 | `TicketSearchModeValidator`（`@Configuration` 构造期校验） |
+| `search.mode` 配成 `db` / `elasticsearch` 以外的值（含 `DB` 大写、或配置项存在但值为空白如 `mode: ""`） | 启动失败，异常信息含非法值 / 配置项名与合法值 | `TicketSearchModeValidator`（`@Configuration` 构造期校验） |
 | `search.mode=elasticsearch` 但 ES 不可达（`ping()` 调 `existsIndex` 抛异常） | 启动失败：`配置项 gateway.itsm.search.mode=elasticsearch，但 Elasticsearch 不可达；请确认 easy-es.address 配置且 ES 已启动` | `TicketSearchModeValidator#ticketSearchEsHealthCheck`（`SmartInitializingSingleton`） |
 | `search.mode=elasticsearch` 但 ES 实现没装配（缺 starter / `easy-es.enable=false`） | 启动失败：提示未装配 `TicketSearchServiceEsImpl` | 同上 |
-| `mq.mode` 配成 `local` / `redis` / `rabbitmq` 以外的值 | 启动失败，异常信息含非法值 | `TicketMqModeValidator` 构造期校验 |
+| `mq.mode` 配成 `local` / `redis` / `rabbitmq` 以外的值（含配置项存在但值为空白 `mode: ""`） | 启动失败，异常信息含非法值 / 配置项名与合法值 | `TicketMqModeValidator` 构造期校验 |
 | `mq.mode=rabbitmq` 但 broker 不可达 / 没有 `RabbitTemplate` | 启动失败（`template.execute(channel -> true)` 探测）；**不降级到 local** | `TicketMqModeValidator#ticketMqModeHealthCheck` |
 | `mq.mode=redis` 但 Redis 运行期故障 | **不在启动期探活**：发送失败由发布器吞异常记日志，pending 由基座 `RedisPendingMessageResendJob` 重投 | `TicketMqModeValidator` 注释说明 |
 | `mq.mode=local` 时 RabbitMQ 没起 | 不会去连 5672（`RabbitAutoConfiguration` 懒连接） | `RabbitAutoConfigurationLocalModeTest` |
@@ -345,24 +345,24 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 ## 测试
 
 ```bash
-# 模块测试（395 用例；需要 JDK 17，无外部依赖：H2 内存库 + mock，不需要 MySQL / Redis）
+# 模块测试（403 用例；需要 JDK 17，无外部依赖：H2 内存库 + mock，不需要 MySQL / Redis）
 mvn -B -q -pl yudao-module-itsm test
 
 # 整体编译（含 yudao-server）
 mvn -B -q -pl yudao-server -am compile -DskipTests
 ```
 
-**当前：395 个用例全部通过**（`yudao-module-itsm` 42 个测试类）。不追求覆盖率数字，只给每个设计点配一个有意义的断言：
+**当前：403 个用例全部通过**（`yudao-module-itsm` 43 个测试类）。不追求覆盖率数字，只给每个设计点配一个有意义的断言：
 
 | 覆盖面 | 主要测试类 | 说明 |
 |---|---|---|
 | Flowable **真引擎**集成 | `TicketFlowTest`、`TicketTaskFlowTest`、`TicketFlowListenerTest`、`TicketFlowListenerEventPublishTest`、`TicketFlowDefinitionInitializerTest` | 真 Flowable 8.0 引擎跑在 H2 上：发起流程 → 分派 → 接单 → 处理完成 → 验收 / 驳回 / 退回重分派 → 关闭；重复事件幂等；首笔 `TASK_CREATED` 早于 `processInstanceId` 回写用 businessKey 兜底；驳回后重新分派覆盖旧处理人；流程定义按租户幂等部署 |
-| 工单 CRUD / 状态 / 并发 | `TicketServiceTest`、`TicketMapperTest`、`TicketControllerTest`、`TicketTaskControllerTest`、`TicketPageTest` | 工单号递增、SLA 截止时间计算、CAS 0 行区分「不存在」与「状态已变更」、枚举校验、`@Idempotent` 注解契约、审计字段填充、延迟关联分页 SQL |
+| 工单 CRUD / 状态 / 并发 | `TicketServiceTest`、`TicketCreateRetryTest`、`TicketMapperTest`、`TicketControllerTest`、`TicketTaskControllerTest`、`TicketPageTest` | 工单号递增、并发撞 `uk_ticket_no` 时重新取号重试（最多 3 次）且流程只启动一次、创建时忽略 `assigneeId`、SLA 截止时间计算、CAS 0 行区分「不存在」与「状态已变更」、枚举校验、`@Idempotent` 注解契约、审计字段填充、延迟关联分页 SQL |
 | SLA | `SlaServiceTest`（30 用例）、`SlaScanJobTest`、`SlaNotifierImplTest`、`SlaNotifyDispatcherTest`、`SlaNotifiedMarkerRedisImplTest`、`SlaRuleControllerTest`、`SlaRuleMapperTest`、`SlaCacheEvictTest` | 超时 / 预警判定、待验收与已关闭排除、按规则 warn 精确窗口、游标分批、CAS 防重、通知对象（处理人 + 部门负责人 / 未分派提交人 + 部门负责人 / 同一人去重）、`@Lock4j` key 含级别、Redis 已通知标记 SETNX + TTL、规则 CRUD 唯一性 + 删除后重建 |
 | 搜索开关 + db / es 两路径 | `TicketSearchServiceTest`、`TicketSearchModeSwitchTest`、`TicketSearchServiceEsImplTest`、`TicketEsQueryBuilderTest`、`TicketSearchIndexServiceTest`、`TicketSearchControllerTest`、`TicketEsSyncJobTest` | db 实现 LIKE 嵌套 OR；默认 / db / es 可达 / es 不可达 fail fast / 非法值 / 大小写敏感；ES DSL 租户 + 数据权限过滤；索引 upsert / delete / syncAll；开关装配用 `ApplicationContextRunner` |
 | MQ 开关（local / redis / rabbitmq） | `TicketMqModeSwitchTest`、`TicketEventPublisherTest`、`TicketEventProcessorTest`、`TicketEventWiringTest`、`TicketEventPublishTest`、`RabbitAutoConfigurationLocalModeTest` | 三种发布器 mock 校验（Stream key / exchange / routing key）、事务提交后发送、消费端按 ticketId 重读库 + 通知 + 索引、event 类型短路、非法值 fail fast、rabbitmq 不可达 fail fast、local 模式不连 RabbitMQ |
 | 通知 | `TicketNotifyServiceTest`、`TicketNotifyTemplateSqlTest` | 4 个模板参数与代码实际传参逐个比对（契约测试）；退回接收人规则；失败吞异常 |
-| 数据权限 H2 集成 | `TicketDataPermissionIntegrationTest`（16 用例，真 `DataPermissionInterceptor` + AOP）、`ItsmTicketDataPermissionRuleTest`（17 用例） | `all` / `self`（reporter OR assignee）/ 部门 / 多角色并集 / 无权限 `null = null`；无登录用户不拼条件；`getTicket` 缓存命中路径 Java 侧 `isVisible`；报表 `enable=false`；ES DSL 里的 scope |
+| 数据权限 H2 集成 | `TicketDataPermissionIntegrationTest`（16 用例，真 `DataPermissionInterceptor` + AOP）、`ItsmTicketDataPermissionRuleTest`（18 用例） | `all` / `self`（reporter OR assignee）/ 部门 / 多角色并集 / 无权限 `null = null`；无登录用户不拼条件；`loginUser.id == null` 时 `isVisible` 不授予「我的」可见性；`getTicket` 缓存命中路径 Java 侧 `isVisible`；报表 `enable=false`；ES DSL 里的 scope |
 | 缓存 | `TicketCacheTest`（28 用例）、`TicketCacheLoaderTest`、`TicketCacheStoreRedisImplTest`、`TicketCacheWiringTest`、`TicketCacheWiringSmokeTest` | 命中 / miss 回填 / 空值标记防穿透 / 租户隔离（key 带 tenantId、跨租户不命中、无租户不缓存）/ 写时 afterCommit 失效 / 锁回源 double-check / 基础设施异常降级 DB |
 | 报表 | `TicketReportServiceTest`、`TicketReportControllerTest` | 5 个指标口径（状态固定 5 行、未分类分组、分类已删除 / 跨租户不拼名、SLA 达成率分母 0、平均时长、处理人 Top10）、Excel 导出列 |
 
@@ -383,9 +383,9 @@ mvn -B -q -pl yudao-server -am compile -DskipTests
 7. **没有用 `@RateLimiter`**：设计文档 §6.8.3 提的「创建工单等高价接口标一个」本轮只做了 `@Idempotent`（5 秒同用户去重），没有加限流注解（`@RateLimiter` 是可选建议，不是硬要求）。
 8. **没有 SSE 实时推送**：设计文档 §6.6 写的是「M2 不做实时推送，站内信落库为主；时间允许再调 `SseSenderApi`」——未接入，通知只在站内信里。
 9. **`assignTicket` 的 `assigneeId` 不校验租户归属**：只校验 `AdminUserApi.getUser(assigneeId)` 存在且启用，没校验该用户是否属于当前租户（基座 `AdminUserApi` 是跨租户查询）。单租户使用没问题；多租户开放给外部管理员时需要补。
-10. **报表是 tenant-wide、`getTicket` 的可见性校验在 Java 层**：报表不按工单三级可见范围过滤（决策 7）；`getTicket` 走缓存 / 不带数据权限的 SQL，可见性由 `ItsmTicketDataPermissionRule#isVisible` 在 Java 侧补齐（`isVisible` 缺一个 null userId 防御，SQL 分支有；`rule` 软依赖缺失时 fail-open，仅测试切片会没有该 Bean）。
+10. **报表是 tenant-wide、`getTicket` 的可见性校验在 Java 层**：报表不按工单三级可见范围过滤（决策 7）；`getTicket` 走缓存 / 不带数据权限的 SQL，可见性由 `ItsmTicketDataPermissionRule#isVisible` 在 Java 侧补齐（`isVisible` 与 SQL 分支同样防御 `loginUser.id == null`；`rule` 软依赖缺失时 fail-open，仅测试切片会没有该 Bean）。
 11. **深分页只支持 `status` / `priority` 过滤**：带 `keyword` 或 `createTime` 时退回普通分页；`offset > 1000` 才触发延迟关联（阈值可配 `yudao.itsm.ticket.deep-page-offset-threshold`）。
-12. **`ticketNo` 生成不是原子的**：取当日最大号 + 1，并发创建可能撞 `uk_ticket_no` 导致其中一笔回滚（不会重号，但会失败）；后续可换 Redis INCR 或序列表。
+12. **`ticketNo` 生成不是原子的（并发冲突有重试兜底）**：取当日最大号 + 1；并发创建撞 `uk_ticket_no` 时会重新取号并重试插入最多 3 次（含首次），仍失败则抛 `DuplicateKeyException` 回滚事务（不会重号）。重试在插入语句级别完成，Flowable 流程只在插入成功后启动一次；后续如需彻底消除冲突可换 Redis INCR 或序列表。
 13. **`infra_job` 插入不会自动进 Quartz**：`itsm.sql` 插了任务配置，但 Quartz 调度计划（`QRTZ_*`）不会凭空出现——部署后必须调一次 `POST /admin-api/infra/job/sync`（或管理端编辑保存一次）。`ticketEsSyncJob` 默认 `status = 2 STOP`（db 模式没有该 Bean）。
 14. **其它租户看不到 ITSM 菜单**：只授权了租户 1 的 `super_admin`；租户 121/122/166 等用套餐 111/114，需要把 `26000..26016` 加进 `system_tenant_package.menu_ids`。
 15. **`local` profile 的 `mock-enable=true` / 验证码关闭只适合本地**；`docker-compose.yml` 里 server 默认还是 `local` profile，生产部署要改 `--yudao.security.mock-enable=false` 等。
@@ -424,7 +424,7 @@ itsm/
 ├── yudao-module-infra/              # 基座原样（0 改动）
 ├── yudao-module-bpm/                # 基座原样（0 改动）
 ├── yudao-server/                    # 基座（pom 加 itsm 依赖；Dockerfile 原样）
-└── yudao-module-itsm/               # ★ 自研模块（79 主类 / 42 测试类 / 395 用例）
+└── yudao-module-itsm/               # ★ 自研模块（79 主类 / 43 测试类 / 403 用例）
     ├── pom.xml
     └── src/
         ├── main/java/cn/iocoder/yudao/module/itsm/
@@ -452,7 +452,7 @@ itsm/
         │   ├── bpmn/itsm_ticket_flow.bpmn20.xml     # 流程定义（启动时按租户部署）
         │   └── sql/itsm_notify_template.sql         # 4 个模板（已并入 sql/mysql/itsm.sql；此文件供契约测试读取）
         └── test/
-            ├── java/...                              # 42 个测试类 / 395 用例
+            ├── java/...                              # 43 个测试类 / 403 用例
             └── resources/
                 ├── application-unit-test.yaml
                 └── sql/                              # H2 建表（含 flowable/ LEGACY 版）

@@ -43,12 +43,21 @@ public class TicketMqModeValidator {
     /**
      * 校验配置值是否合法（构造期即校验，非法值让启动直接失败）
      *
-     * 未配置 = 默认 local，合法；空白值也按未配置处理（与 @ConditionalOnProperty 的默认行为一致）。
+     * 未配置（null）= 默认 local，合法；但「配置了键、值为空白」（如 `mode: ""`）不合法：
+     * `@ConditionalOnProperty` 在键存在但值为空时**不会**落到 matchIfMissing，三个实现都不会装配
+     * （或者只剩 matchIfMissing=true 的 local，与空白值语义不一致）；这里在构造期就给出明确提示。
      */
     static void validateMode(Environment environment) {
         String mode = environment.getProperty(TicketMqModeEnum.PROPERTY_MQ_MODE);
-        if (mode == null || mode.isBlank()) {
+        if (mode == null) {
             return;
+        }
+        if (mode.isBlank()) {
+            throw new IllegalStateException(String.format(
+                    "配置项 %s 的值为空白 [%s]，不合法；请设置为 [%s] / [%s] / [%s]，或删除该配置项使用默认值 [%s]",
+                    TicketMqModeEnum.PROPERTY_MQ_MODE, mode,
+                    TicketMqModeEnum.MODE_LOCAL, TicketMqModeEnum.MODE_REDIS, TicketMqModeEnum.MODE_RABBITMQ,
+                    TicketMqModeEnum.MODE_LOCAL));
         }
         TicketMqModeEnum modeEnum = TicketMqModeEnum.findByMode(mode.trim());
         if (modeEnum == null) {
@@ -66,7 +75,7 @@ public class TicketMqModeValidator {
     public SmartInitializingSingleton ticketMqModeHealthCheck(ApplicationContext applicationContext) {
         return () -> {
             String raw = environment.getProperty(TicketMqModeEnum.PROPERTY_MQ_MODE);
-            String mode = raw == null || raw.isBlank() ? TicketMqModeEnum.MODE_LOCAL : raw.trim();
+            String mode = raw == null ? TicketMqModeEnum.MODE_LOCAL : raw.trim();
             TicketEventPublisher publisher;
             try {
                 publisher = applicationContext.getBean(TicketEventPublisher.class);

@@ -28,7 +28,7 @@ public class TicketCreateReqVO {
     @InEnum(value = TicketPriorityEnum.class, message = "优先级必须是 {value}")
     private Integer priority;
 
-    @Schema(description = "处理人编号", example = "2048")
+    @Schema(description = "处理人编号（已废弃：创建时被忽略，不会落库；处理人只能通过 POST /itsm/ticket/assign 分派）", example = "2048", deprecated = true)
     private Long assigneeId;
 
 }

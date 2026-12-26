@@ -1,6 +1,7 @@
 package cn.iocoder.yudao.module.itsm.mq;
 
 import cn.iocoder.yudao.framework.datapermission.core.util.DataPermissionUtils;
+import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.framework.tenant.core.util.TenantUtils;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
@@ -73,7 +74,15 @@ public class TicketEventProcessor {
         }
         Long tenantId = event.getTenantId();
         if (tenantId == null) {
-            doProcess(event, indexService);
+            // 兜底：本地事件同步消费 / MQ 拦截器恢复后，线程上可能已有租户上下文
+            tenantId = TenantContextHolder.getTenantId();
+        }
+        if (tenantId == null) {
+            // 生产路径下 TicketEvent.of 一定带租户（TicketDO.tenantId 或发布时 TenantContextHolder）；
+            // 走到这里说明事件不完整（例如测试切片或历史消息）。不能「静默」在无租户上下文下处理：
+            // 记 warn 并显式声明忽略租户（executeIgnore），与基座系统上下文口径一致。
+            log.warn("[process][工单事件({}) 缺少租户编号，按显式忽略租户处理]", event);
+            TenantUtils.executeIgnore(() -> doProcess(event, indexService));
             return;
         }
         // 统一在事件所属租户下处理：Redis 的租户由基座拦截器恢复、Rabbit 由 InvocableHandlerMethod 恢复，

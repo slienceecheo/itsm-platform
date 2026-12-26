@@ -86,11 +86,11 @@
 | `content` | string | 否 | 描述 |
 | `categoryId` | long | 否 | 分类编号（用于匹配 SLA 规则；分类表 `itsm_ticket_category` 目前无维护接口） |
 | `priority` | int | 是 | 优先级 `1..4`（`TicketPriorityEnum`） |
-| `assigneeId` | long | 否 | 处理人编号；**仅落库到工单表**（`TicketDO.assigneeId` 由 `BeanUtils.toBean` 拷贝），不会改变流程变量、不会让 Flowable 把 `handle` 任务分给此人——处理人必须通过 `POST /itsm/ticket/assign` 分派（同时推进流程 + 写 `assignee_id`） |
+| `assigneeId` | long | 否 | **已废弃：创建时被忽略，不会落库**（VO 中保留仅为向后兼容）。处理人只能通过 `POST /itsm/ticket/assign` 分派（分派同时推进 Flowable 的 `handle` 任务并写 `assignee_id`）。不能在创建时写入的原因：`handle` 节点是「审批人自选」(`candidateStrategy=34`)，只有 `assign` 时 `nextAssignees` 才会把任务分给处理人；若创建时把 `assigneeId` 落库，会出现「状态 1 已分配 + 工单表有处理人，但 `handle` 任务无处理人」的半坏状态（接单能过、处理完不成） |
 
 - 响应：`CommonResult<Long>`（新工单编号）
 - 副作用：生成 `ticketNo = T{yyyyMMdd}{4 位当日序号}`；写入 `reporterId = 当前登录用户`、`reporterDeptId = 当前登录用户部门`（快照）；按 `(categoryId, priority)` 匹配 `itsm_sla_rule` 算 `slaDueTime = now + durationMinutes`（无规则则为 `null`）；启动 Flowable 流程实例并回写 `processInstanceId`；事务提交后发 `ticket_created` 事件（db 模式无消费者、静默短路）。
-- 并发注意：`ticketNo` 取「当日最大号 + 1」，并发创建可能撞 `uk_ticket_no` 唯一索引，插入失败事务回滚（不会重号）。
+- 并发注意：`ticketNo` 取「当日最大号 + 1」；并发创建撞 `uk_ticket_no` 唯一索引时，服务端会重新取号并重试插入（最多 3 次，含首次），仍冲突才抛错回滚（不会重号，也不会因一次冲突直接丢单）。
 
 ### 1.2 工单分页
 
@@ -164,7 +164,7 @@
 - 实现由 `gateway.itsm.search.mode` 决定（设计文档 §4.2 / §6.5）：
   - `db`（默认）：MyBatis-Plus 条件构造 `(title LIKE %kw% OR content LIKE %kw%)` 嵌套在 `AND` 中，加 `status` / `priority` / `createTime` 过滤，`id DESC`；走基座租户拦截器 + 数据权限规则（`@DataPermission`）
   - `elasticsearch`：`TicketSearchServiceEsImpl` → Easy-ES `TicketEsMapper.pageQuery`（索引 `itsm_ticket`；`title`/`content` IK 分词、`status`/`priority`/`tenantId` keyword/long 过滤、`createTime` 范围；租户与数据权限在 `TicketEsQueryBuilder` 里显式拼进 DSL；单页上限 200）
-- 启动校验：`gateway.itsm.search.mode` 非法值（含大小写不匹配）启动失败；`elasticsearch` 模式启动时 `ping()` 失败 → 启动失败并提示 `gateway.itsm.search.mode=elasticsearch，但 Elasticsearch 不可达`，**不静默降级到 db**。
+- 启动校验：`gateway.itsm.search.mode` 非法值（含大小写不匹配；以及「配置项存在但值为空白」如 `mode: ""`——`@ConditionalOnProperty` 不会把它当作未配置）启动失败；`elasticsearch` 模式启动时 `ping()` 失败 → 启动失败并提示 `gateway.itsm.search.mode=elasticsearch，但 Elasticsearch 不可达`，**不静默降级到 db**。
 
 ---
 
@@ -292,7 +292,7 @@ curl -s "$BASE/itsm/ticket/report/summary" "${H1[@]}"
 > 用 `admin`（`test1`）走会在第 3 步失败：admin 的部门 103 的负责人是用户 104（普通角色 2，没有 `itsm:ticket:update`），分派任务落在 104 身上。admin 自己权限够（过得了 `@PreAuthorize`），但 Flowable 任务审批人校验 `validateTask` 会抛 `TASK_OPERATE_FAIL_ASSIGN_NOT_SELF` → 返回业务错误码 `1_009_005_001`（HTTP 200，`msg` = 「操作失败，原因：该任务的审批人不是你」）；换成用户 104 调则是 `code = 403`（缺 `itsm:ticket:update`）。这也是为什么示例改用 `yuanma`（部门 106，负责人 = 自己）。
 
 > 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（本机 Docker 未运行、Redis 未启动，无法起 yudao-server）；
-> 接口路径、参数、权限来自 Controller / VO 源码，SQL 与状态投影逻辑由 395 个单测 + H2 集成测试验证；请以实际运行为准，发现不符请提 issue。
+> 接口路径、参数、权限来自 Controller / VO 源码，SQL 与状态投影逻辑由 403 个单测 + H2 集成测试验证；请以实际运行为准，发现不符请提 issue。
 
 ---
 

@@ -33,12 +33,21 @@ public class TicketSearchModeValidator {
     /**
      * 校验配置值是否合法（构造期即校验，非法值让启动直接失败）
      *
-     * 未配置 = 默认 db，合法；空白值也按未配置处理（与 @ConditionalOnProperty 的默认行为一致）。
+     * 未配置（null）= 默认 db，合法；但「配置了键、值为空白」（如 `mode: ""`）不合法：
+     * `@ConditionalOnProperty(havingValue = "db", matchIfMissing = true)` 在键存在但值为空时
+     * **不匹配**，两个实现都不会装配；这里在构造期就给出明确提示，而不是等运行时 NoSuchBeanDefinition。
      */
     static void validateMode(Environment environment) {
         String mode = environment.getProperty(TicketSearchModeEnum.PROPERTY_SEARCH_MODE);
-        if (mode == null || mode.isBlank()) {
+        if (mode == null) {
             return;
+        }
+        if (mode.isBlank()) {
+            throw new IllegalStateException(String.format(
+                    "配置项 %s 的值为空白 [%s]，不合法；请设置为 [%s] 或 [%s]，或删除该配置项使用默认值 [%s]",
+                    TicketSearchModeEnum.PROPERTY_SEARCH_MODE, mode,
+                    TicketSearchModeEnum.MODE_DB, TicketSearchModeEnum.MODE_ELASTICSEARCH,
+                    TicketSearchModeEnum.MODE_DB));
         }
         TicketSearchModeEnum modeEnum = TicketSearchModeEnum.findByMode(mode.trim());
         if (modeEnum == null) {

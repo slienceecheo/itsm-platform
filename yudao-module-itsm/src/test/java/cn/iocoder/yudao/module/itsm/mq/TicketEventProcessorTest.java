@@ -1,5 +1,6 @@
 package cn.iocoder.yudao.module.itsm.mq;
 
+import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.framework.test.core.ut.BaseMockitoUnitTest;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
@@ -11,6 +12,7 @@ import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.ObjectProvider;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -147,6 +149,49 @@ public class TicketEventProcessorTest extends BaseMockitoUnitTest {
         org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () ->
                 newProcessor(true).process(TicketEvent.of(TicketEventTypeEnum.TICKET_ASSIGNED, 10L, 1L)));
         verify(ticketSearchIndexService, never()).upsert(any());
+    }
+
+    @Test
+    public void testProcess_missingTenantId_noContext_explicitIgnore() {
+        // 事件与线程都没有租户（如测试切片 / 历史消息）：不能静默处理，但也不能丢事件——
+        // 记 warn 后显式 executeIgnore 处理
+        TicketDO ticket = new TicketDO().setId(10L).setAssigneeId(200L);
+        java.util.concurrent.atomic.AtomicReference<Boolean> ignoredDuringQuery =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        when(ticketMapper.selectById(10L)).thenAnswer(invocation -> {
+            ignoredDuringQuery.set(TenantContextHolder.isIgnore());
+            return ticket;
+        });
+        try {
+            newProcessor(true).process(new TicketEvent().setType(TicketEventTypeEnum.TICKET_ASSIGNED)
+                    .setTicketId(10L).setTenantId(null));
+        } finally {
+            TenantContextHolder.clear();
+        }
+        // 断言：在显式忽略租户的上下文下处理（不是无上下文裸跑）
+        assertEquals(Boolean.TRUE, ignoredDuringQuery.get());
+        verify(ticketNotifyService).notifyTicketAssigned(ticket);
+        verify(ticketSearchIndexService).upsert(ticket);
+    }
+
+    @Test
+    public void testProcess_missingTenantId_usesThreadTenantContext() {
+        // 事件缺租户但当前线程有租户上下文（MQ 拦截器已恢复 / local 发布线程）：按线程租户处理
+        TicketDO ticket = new TicketDO().setId(10L).setAssigneeId(200L);
+        java.util.concurrent.atomic.AtomicReference<Long> tenantDuringQuery = new java.util.concurrent.atomic.AtomicReference<>();
+        when(ticketMapper.selectById(10L)).thenAnswer(invocation -> {
+            tenantDuringQuery.set(TenantContextHolder.getTenantId());
+            return ticket;
+        });
+        TenantContextHolder.setTenantId(2L);
+        try {
+            newProcessor(false).process(new TicketEvent().setType(TicketEventTypeEnum.TICKET_ASSIGNED)
+                    .setTicketId(10L));
+        } finally {
+            TenantContextHolder.clear();
+        }
+        assertEquals(2L, tenantDuringQuery.get());
+        verify(ticketNotifyService).notifyTicketAssigned(ticket);
     }
 
     @Test

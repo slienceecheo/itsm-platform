@@ -93,6 +93,18 @@ public class TicketSearchModeSwitchTest {
     // ========== 非法值 ==========
 
     @Test
+    public void testModeBlank_failsFastWithClearMessage() {
+        // 配置项存在但值为空字符串：@ConditionalOnProperty(havingValue="db", matchIfMissing=true) 不会匹配，
+        // 两个实现都不会装配；校验器必须在启动期给出明确提示（而不是等运行时 NoSuchBeanDefinition）
+        runner.withPropertyValues("gateway.itsm.search.mode=").run(context -> {
+            assertNotNull(context.getStartupFailure(), "空白模式值必须启动失败");
+            Throwable failure = context.getStartupFailure();
+            assertTrue(hasCauseWithMessage(failure, "gateway.itsm.search.mode"), "失败信息应包含配置项名，实际：" + failure);
+            assertTrue(hasCauseWithMessage(failure, "elasticsearch"), "失败信息应提示合法值，实际：" + failure);
+        });
+    }
+
+    @Test
     public void testModeInvalid_failsFastWithClearMessage() {
         runner.withPropertyValues("gateway.itsm.search.mode=foobar").run(context -> {
             assertNotNull(context.getStartupFailure(), "非法模式值必须启动失败");

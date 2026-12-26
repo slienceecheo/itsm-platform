@@ -143,14 +143,15 @@ public class TicketServiceTest extends BaseDbUnitTest {
     }
 
     @Test
-    public void testCreateTicket_withAssignee() {
-        // 准备参数：创建时指定处理人
+    public void testCreateTicket_withAssignee_ignored() {
+        // 准备参数：创建时传了 assigneeId —— 必须被忽略，不能落库
+        // （handle 节点是审批人自选，只有 assign 才会把任务分给处理人；创建时落库会造成「状态已分配但任务无处理人」的半坏状态）
         TicketCreateReqVO reqVO = buildCreateReqVO("打印机故障").setAssigneeId(200L);
         when(ticketFlowService.startFlow(any())).thenReturn("process-instance-2");
         // 调用
         Long id = ticketService.createTicket(1L, 100L, reqVO);
-        // 断言
-        assertEquals(200L, ticketMapper.selectById(id).getAssigneeId());
+        // 断言：工单表 assignee_id 为 null（处理人只能通过 assign 接口分派）
+        assertNull(ticketMapper.selectById(id).getAssigneeId());
     }
 
     @Test
