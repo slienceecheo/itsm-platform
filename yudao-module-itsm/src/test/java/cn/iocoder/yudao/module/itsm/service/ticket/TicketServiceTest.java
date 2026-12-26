@@ -1,0 +1,264 @@
+package cn.iocoder.yudao.module.itsm.service.ticket;
+
+import cn.iocoder.yudao.framework.common.pojo.PageResult;
+import cn.iocoder.yudao.framework.test.core.ut.BaseDbUnitTest;
+import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketCreateReqVO;
+import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketPageReqVO;
+import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
+import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
+import cn.iocoder.yudao.module.itsm.enums.TicketPriorityEnum;
+import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import jakarta.annotation.Resource;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.Import;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import static cn.iocoder.yudao.framework.test.core.util.AssertUtils.assertPojoEquals;
+import static cn.iocoder.yudao.framework.test.core.util.AssertUtils.assertServiceException;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_NOT_EXISTS;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATUS_CHANGED;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATUS_INVALID;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+/**
+ * {@link TicketServiceImpl} 的单元测试类
+ */
+@Import(TicketServiceImpl.class)
+public class TicketServiceTest extends BaseDbUnitTest {
+
+    private static final DateTimeFormatter TICKET_NO_DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd");
+
+    @Resource
+    private TicketServiceImpl ticketService;
+
+    @Resource
+    private TicketMapper ticketMapper;
+
+    // ========== createTicket ==========
+
+    @Test
+    public void testCreateTicket_success() {
+        // 准备参数
+        TicketCreateReqVO reqVO = new TicketCreateReqVO().setTitle("登录失败")
+                .setContent("无法登录系统").setCategoryId(10L)
+                .setPriority(TicketPriorityEnum.HIGH.getPriority());
+        // 调用
+        Long id = ticketService.createTicket(1L, 100L, reqVO);
+        // 断言：工单号 T + yyyyMMdd + 4 位序号
+        assertNotNull(id);
+        TicketDO ticket = ticketMapper.selectById(id);
+        assertEquals("T" + LocalDate.now().format(TICKET_NO_DATE_FORMATTER) + "0001", ticket.getTicketNo());
+        // 断言：初始状态、提交人快照
+        assertEquals(TicketStatusEnum.NEW.getStatus(), ticket.getStatus());
+        assertEquals(1L, ticket.getReporterId());
+        assertEquals(100L, ticket.getReporterDeptId());
+        assertEquals(0, ticket.getSlaStatus());
+        assertNull(ticket.getAssigneeId());
+        // 断言：业务字段
+        assertEquals("登录失败", ticket.getTitle());
+        assertEquals("无法登录系统", ticket.getContent());
+        assertEquals(10L, ticket.getCategoryId());
+        assertEquals(TicketPriorityEnum.HIGH.getPriority(), ticket.getPriority());
+    }
+
+    @Test
+    public void testCreateTicket_withAssignee() {
+        // 准备参数：创建时指定处理人
+        TicketCreateReqVO reqVO = buildCreateReqVO("打印机故障").setAssigneeId(200L);
+        // 调用
+        Long id = ticketService.createTicket(1L, 100L, reqVO);
+        // 断言
+        assertEquals(200L, ticketMapper.selectById(id).getAssigneeId());
+    }
+
+    @Test
+    public void testCreateTicket_ticketNoIncrement() {
+        // 准备参数
+        String prefix = "T" + LocalDate.now().format(TICKET_NO_DATE_FORMATTER);
+        // 调用：连续创建 2 张工单
+        Long id1 = ticketService.createTicket(1L, 100L, buildCreateReqVO("第一个工单"));
+        Long id2 = ticketService.createTicket(1L, 100L, buildCreateReqVO("第二个工单"));
+        // 断言：当日序号自增
+        assertEquals(prefix + "0001", ticketMapper.selectById(id1).getTicketNo());
+        assertEquals(prefix + "0002", ticketMapper.selectById(id2).getTicketNo());
+    }
+
+    // ========== getTicket ==========
+
+    @Test
+    public void testGetTicket_success() {
+        // mock 数据
+        TicketDO ticket = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 调用
+        TicketDO result = ticketService.getTicket(ticket.getId());
+        // 断言：忽略时间、逻辑删除字段（H2 只存微秒；deleted 由 DB 默认值填充）
+        assertNotNull(result);
+        assertPojoEquals(ticket, result, "createTime", "updateTime", "deleted");
+    }
+
+    @Test
+    public void testGetTicket_notExists() {
+        // 调用，并断言
+        assertNull(ticketService.getTicket(1L));
+    }
+
+    // ========== getTicketPage ==========
+
+    @Test
+    public void testGetTicketPage_noFilter() {
+        // mock 数据
+        TicketDO ticket1 = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        TicketDO ticket2 = insertTicket("T202612260002", "打印机故障", TicketStatusEnum.ASSIGNED, TicketPriorityEnum.HIGH);
+        TicketDO ticket3 = insertTicket("T202612260003", "网络中断", TicketStatusEnum.PROCESSING, TicketPriorityEnum.URGENT);
+        // 调用
+        PageResult<TicketDO> pageResult = ticketService.getTicketPage(new TicketPageReqVO());
+        // 断言：默认按 id 倒序返回全部（H2 的雪花 id 顺序不与插入顺序严格一致，故用集合断言）
+        assertEquals(3L, pageResult.getTotal());
+        assertEquals(3, pageResult.getList().size());
+        assertEquals(Set.of(ticket1.getId(), ticket2.getId(), ticket3.getId()),
+                pageResult.getList().stream().map(TicketDO::getId).collect(Collectors.toSet()));
+    }
+
+    @Test
+    public void testGetTicketPage_status() {
+        // mock 数据
+        insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        TicketDO assigned = insertTicket("T202612260002", "打印机故障", TicketStatusEnum.ASSIGNED, TicketPriorityEnum.HIGH);
+        // 准备参数
+        TicketPageReqVO reqVO = new TicketPageReqVO();
+        reqVO.setStatus(TicketStatusEnum.ASSIGNED.getStatus());
+        // 调用
+        PageResult<TicketDO> pageResult = ticketService.getTicketPage(reqVO);
+        // 断言
+        assertEquals(1L, pageResult.getTotal());
+        assertEquals(assigned.getId(), pageResult.getList().get(0).getId());
+    }
+
+    @Test
+    public void testGetTicketPage_priority() {
+        // mock 数据
+        TicketDO high = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.HIGH);
+        insertTicket("T202612260002", "打印机故障", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 准备参数
+        TicketPageReqVO reqVO = new TicketPageReqVO();
+        reqVO.setPriority(TicketPriorityEnum.HIGH.getPriority());
+        // 调用
+        PageResult<TicketDO> pageResult = ticketService.getTicketPage(reqVO);
+        // 断言
+        assertEquals(1L, pageResult.getTotal());
+        assertEquals(high.getId(), pageResult.getList().get(0).getId());
+    }
+
+    @Test
+    public void testGetTicketPage_keyword() {
+        // mock 数据：标题、内容各命中一条
+        TicketDO titleMatch = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        TicketDO contentMatch = insertTicket("T202612260002", "打印机故障", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        contentMatch.setContent("登录页无法打开，可能是 SSO 异常");
+        ticketMapper.updateById(contentMatch);
+        insertTicket("T202612260003", "网络中断", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 准备参数
+        TicketPageReqVO reqVO = new TicketPageReqVO();
+        reqVO.setKeyword("登录");
+        // 调用
+        PageResult<TicketDO> pageResult = ticketService.getTicketPage(reqVO);
+        // 断言：标题 OR 内容模糊匹配
+        assertEquals(2L, pageResult.getTotal());
+        assertEquals(Set.of(titleMatch.getId(), contentMatch.getId()),
+                pageResult.getList().stream().map(TicketDO::getId).collect(Collectors.toSet()));
+    }
+
+    @Test
+    public void testGetTicketPage_pageParam() {
+        // mock 数据
+        TicketDO ticket1 = insertTicket("T202612260001", "工单一", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        TicketDO ticket2 = insertTicket("T202612260002", "工单二", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        TicketDO ticket3 = insertTicket("T202612260003", "工单三", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 准备参数
+        TicketPageReqVO pageReqVO = new TicketPageReqVO();
+        pageReqVO.setPageNo(1);
+        pageReqVO.setPageSize(2);
+        // 调用：第 1 页 2 条
+        PageResult<TicketDO> page1 = ticketService.getTicketPage(pageReqVO);
+        // 断言
+        assertEquals(3L, page1.getTotal());
+        assertEquals(2, page1.getList().size());
+        // 调用：第 2 页 1 条
+        pageReqVO.setPageNo(2);
+        PageResult<TicketDO> page2 = ticketService.getTicketPage(pageReqVO);
+        // 断言：两页不重叠，合起来是全部 3 条
+        assertEquals(3L, page2.getTotal());
+        assertEquals(1, page2.getList().size());
+        Set<Long> allIds = new HashSet<>(Set.of(ticket1.getId(), ticket2.getId(), ticket3.getId()));
+        Set<Long> pageIds = new HashSet<>();
+        page1.getList().forEach(ticket -> pageIds.add(ticket.getId()));
+        page2.getList().forEach(ticket -> pageIds.add(ticket.getId()));
+        assertEquals(allIds, pageIds);
+        assertEquals(3, pageIds.size());
+    }
+
+    // ========== updateTicketStatus ==========
+
+    @Test
+    public void testUpdateTicketStatus_success() {
+        // mock 数据：新建状态
+        TicketDO ticket = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 调用
+        ticketService.updateTicketStatus(ticket.getId(), TicketStatusEnum.NEW, TicketStatusEnum.PROCESSING);
+        // 断言
+        assertEquals(TicketStatusEnum.PROCESSING.getStatus(), ticketMapper.selectById(ticket.getId()).getStatus());
+    }
+
+    @Test
+    public void testUpdateTicketStatus_notExists() {
+        // 调用，并断言
+        assertServiceException(() -> ticketService.updateTicketStatus(
+                1L, TicketStatusEnum.NEW, TicketStatusEnum.PROCESSING), TICKET_NOT_EXISTS);
+    }
+
+    @Test
+    public void testUpdateTicketStatus_fromMismatch() {
+        // mock 数据：当前为新建状态
+        TicketDO ticket = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 调用，并断言：CAS 失败（预期状态与实际不一致）
+        assertServiceException(() -> ticketService.updateTicketStatus(
+                ticket.getId(), TicketStatusEnum.ASSIGNED, TicketStatusEnum.PROCESSING), TICKET_STATUS_CHANGED);
+        // 断言：状态未被修改
+        assertEquals(TicketStatusEnum.NEW.getStatus(), ticketMapper.selectById(ticket.getId()).getStatus());
+    }
+
+    @Test
+    public void testUpdateTicketStatus_sameStatus() {
+        // mock 数据
+        TicketDO ticket = insertTicket("T202612260001", "登录失败", TicketStatusEnum.NEW, TicketPriorityEnum.LOW);
+        // 调用，并断言：from 与 to 相同，拒绝空转
+        assertServiceException(() -> ticketService.updateTicketStatus(
+                ticket.getId(), TicketStatusEnum.NEW, TicketStatusEnum.NEW), TICKET_STATUS_INVALID);
+    }
+
+    // ========== 工具方法 ==========
+
+    private static TicketCreateReqVO buildCreateReqVO(String title) {
+        return new TicketCreateReqVO().setTitle(title)
+                .setContent("内容：" + title)
+                .setPriority(TicketPriorityEnum.MEDIUM.getPriority());
+    }
+
+    private TicketDO insertTicket(String ticketNo, String title, TicketStatusEnum status, TicketPriorityEnum priority) {
+        TicketDO ticket = new TicketDO().setTicketNo(ticketNo).setTitle(title)
+                .setContent("内容：" + title).setStatus(status.getStatus())
+                .setPriority(priority.getPriority()).setReporterId(1L)
+                .setReporterDeptId(100L).setSlaStatus(0);
+        ticket.setTenantId(1L);
+        ticketMapper.insert(ticket);
+        return ticket;
+    }
+
+}
