@@ -81,6 +81,64 @@ public interface TicketMapper extends BaseMapperX<TicketDO> {
     }
 
     /**
+     * 分派：写入处理人，并清空上一次的接单时间（重新分派后要重新接单）
+     *
+     * 条件：工单不是「已关闭」——已关闭是终态，不能被流转动作改写（设计文档 §6.1 状态权威在 Flowable）。
+     * 实体参数用 {@code new TicketDO().setAssigneeId(...)}，保留 MetaObjectHandler.updateFill；
+     * {@code accepted_time} 需要置空，只能通过 wrapper.set 设置（实体形式会忽略 null 字段）。
+     *
+     * @param id         工单编号
+     * @param assigneeId 处理人编号
+     * @return 更新行数；0 表示工单已关闭或不存在
+     */
+    default int assign(Long id, Long assigneeId) {
+        return update(new TicketDO().setAssigneeId(assigneeId), new LambdaUpdateWrapper<TicketDO>()
+                .eq(TicketDO::getId, id)
+                .ne(TicketDO::getStatus, TicketStatusEnum.CLOSED.getStatus())
+                .set(TicketDO::getAcceptedTime, null));
+    }
+
+    /**
+     * 退回重新分派：清空处理人 / 接单时间（工单回到「已分配」等重新分派）
+     *
+     * @param id 工单编号
+     * @return 更新行数
+     */
+    default int clearAssignee(Long id) {
+        return update(new TicketDO(), new LambdaUpdateWrapper<TicketDO>()
+                .eq(TicketDO::getId, id)
+                .ne(TicketDO::getStatus, TicketStatusEnum.CLOSED.getStatus())
+                .set(TicketDO::getAssigneeId, null)
+                .set(TicketDO::getAcceptedTime, null));
+    }
+
+    /**
+     * 处理完成：写入解决时间（SLA 按解决停表，待验收期间暂停计时，见设计文档 §6.4）
+     *
+     * @param id           工单编号
+     * @param resolvedTime 解决时间
+     * @return 更新行数；0 表示当前不是「待验收」（状态投影尚未完成）
+     */
+    default int resolve(Long id, LocalDateTime resolvedTime) {
+        return update(new TicketDO().setResolvedTime(resolvedTime), new LambdaUpdateWrapper<TicketDO>()
+                .eq(TicketDO::getId, id)
+                .eq(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus()));
+    }
+
+    /**
+     * 验收驳回：清空解决时间，SLA 恢复计时（回到「处理中」，见设计文档 §6.4）
+     *
+     * @param id 工单编号
+     * @return 更新行数
+     */
+    default int clearResolvedTime(Long id) {
+        return update(new TicketDO(), new LambdaUpdateWrapper<TicketDO>()
+                .eq(TicketDO::getId, id)
+                .eq(TicketDO::getStatus, TicketStatusEnum.PROCESSING.getStatus())
+                .set(TicketDO::getResolvedTime, null));
+    }
+
+    /**
      * 关闭工单：任何非「已关闭」状态 → 4 已关闭，同时写入关闭时间（幂等）
      *
      * @param id         工单编号

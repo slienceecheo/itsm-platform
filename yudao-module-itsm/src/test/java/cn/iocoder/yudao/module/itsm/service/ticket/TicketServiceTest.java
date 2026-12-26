@@ -4,12 +4,16 @@ import cn.iocoder.yudao.framework.common.enums.UserTypeEnum;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
 import cn.iocoder.yudao.framework.security.core.LoginUser;
 import cn.iocoder.yudao.framework.test.core.ut.BaseDbUnitTest;
+import cn.iocoder.yudao.module.bpm.service.task.BpmProcessInstanceUpdateService;
+import cn.iocoder.yudao.module.bpm.service.task.BpmTaskQueryService;
+import cn.iocoder.yudao.module.bpm.service.task.BpmTaskUpdateService;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketCreateReqVO;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketPageReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.TicketPriorityEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.Import;
@@ -27,6 +31,7 @@ import java.util.stream.Collectors;
 
 import static cn.iocoder.yudao.framework.test.core.util.AssertUtils.assertPojoEquals;
 import static cn.iocoder.yudao.framework.test.core.util.AssertUtils.assertServiceException;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_NOT_ASSIGNEE;
 import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_NOT_EXISTS;
 import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATUS_CHANGED;
 import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATUS_INVALID;
@@ -54,6 +59,18 @@ public class TicketServiceTest extends BaseDbUnitTest {
 
     @MockitoBean
     private TicketFlowService ticketFlowService;
+
+    @MockitoBean
+    private BpmTaskQueryService bpmTaskQueryService;
+
+    @MockitoBean
+    private BpmTaskUpdateService bpmTaskUpdateService;
+
+    @MockitoBean
+    private BpmProcessInstanceUpdateService bpmProcessInstanceUpdateService;
+
+    @MockitoBean
+    private AdminUserApi adminUserApi;
 
     // ========== createTicket ==========
 
@@ -299,6 +316,45 @@ public class TicketServiceTest extends BaseDbUnitTest {
         // 调用，并断言：from 与 to 相同，拒绝空转
         assertServiceException(() -> ticketService.updateTicketStatus(
                 ticket.getId(), TicketStatusEnum.NEW, TicketStatusEnum.NEW), TICKET_STATUS_INVALID);
+    }
+
+    // ========== acceptTicket ==========
+
+    @Test
+    public void testAcceptTicket_success() {
+        // mock 数据：已分配 + 处理人 200
+        TicketDO ticket = insertTicket("T202612260030", "登录失败", TicketStatusEnum.ASSIGNED, TicketPriorityEnum.LOW);
+        ticket.setAssigneeId(200L);
+        ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setAssigneeId(200L));
+        // 调用：处理人接单
+        ticketService.acceptTicket(ticket.getId(), 200L);
+        // 断言：1 → 2，写接单时间
+        TicketDO accepted = ticketMapper.selectById(ticket.getId());
+        assertEquals(TicketStatusEnum.PROCESSING.getStatus(), accepted.getStatus());
+        assertNotNull(accepted.getAcceptedTime());
+    }
+
+    @Test
+    public void testAcceptTicket_legacyTicketWithoutAssignee_allowed() {
+        // 场景：分派功能上线前的历史工单（assignee_id 为空）不校验身份，保持向后兼容
+        TicketDO ticket = insertTicket("T202612260031", "登录失败", TicketStatusEnum.ASSIGNED, TicketPriorityEnum.LOW);
+        // 调用
+        ticketService.acceptTicket(ticket.getId(), 200L);
+        // 断言
+        assertEquals(TicketStatusEnum.PROCESSING.getStatus(), ticketMapper.selectById(ticket.getId()).getStatus());
+    }
+
+    @Test
+    public void testAcceptTicket_notAssignee() {
+        // mock 数据：已分配 + 处理人 200
+        TicketDO ticket = insertTicket("T202612260032", "登录失败", TicketStatusEnum.ASSIGNED, TicketPriorityEnum.LOW);
+        ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setAssigneeId(200L));
+        // 调用，并断言：别人不能接单
+        assertServiceException(() -> ticketService.acceptTicket(ticket.getId(), 300L), TICKET_NOT_ASSIGNEE);
+        // 断言：状态与接单时间未被修改
+        TicketDO after = ticketMapper.selectById(ticket.getId());
+        assertEquals(TicketStatusEnum.ASSIGNED.getStatus(), after.getStatus());
+        assertNull(after.getAcceptedTime());
     }
 
     // ========== 工具方法 ==========

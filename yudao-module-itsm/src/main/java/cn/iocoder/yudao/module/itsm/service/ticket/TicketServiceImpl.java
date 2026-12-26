@@ -2,17 +2,27 @@ package cn.iocoder.yudao.module.itsm.service.ticket;
 
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
+import cn.iocoder.yudao.framework.common.enums.CommonStatusEnum;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
 import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
 import cn.iocoder.yudao.framework.tenant.core.util.TenantUtils;
+import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskApproveReqVO;
+import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskRejectReqVO;
+import cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants;
+import cn.iocoder.yudao.module.bpm.service.task.BpmProcessInstanceUpdateService;
+import cn.iocoder.yudao.module.bpm.service.task.BpmTaskQueryService;
+import cn.iocoder.yudao.module.bpm.service.task.BpmTaskUpdateService;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketCreateReqVO;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketPageReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
+import cn.iocoder.yudao.module.system.api.user.dto.AdminUserRespDTO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.flowable.task.api.Task;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
@@ -20,9 +30,16 @@ import org.springframework.validation.annotation.Validated;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 import static cn.iocoder.yudao.framework.common.exception.util.ServiceExceptionUtil.exception;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_ASSIGNEE_INVALID;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_FLOW_NOT_STARTED;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_FLOW_TASK_NOT_EXISTS;
+import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_NOT_ASSIGNEE;
 import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_NOT_EXISTS;
 import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_NO_EXCEED;
 import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATUS_CHANGED;
@@ -58,6 +75,18 @@ public class TicketServiceImpl implements TicketService {
 
     @Resource
     private TicketFlowService ticketFlowService;
+
+    @Resource
+    private BpmTaskQueryService bpmTaskQueryService;
+
+    @Resource
+    private BpmTaskUpdateService bpmTaskUpdateService;
+
+    @Resource
+    private BpmProcessInstanceUpdateService bpmProcessInstanceUpdateService;
+
+    @Resource
+    private AdminUserApi adminUserApi;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -120,19 +149,173 @@ public class TicketServiceImpl implements TicketService {
     @Transactional(rollbackFor = Exception.class)
     public void acceptTicket(Long ticketId, Long userId) {
         // 1. 校验工单存在（CAS 影响 0 行时，需要区分「不存在」和「状态不是已分配」）
-        if (ticketMapper.selectById(ticketId) == null) {
+        TicketDO ticket = ticketMapper.selectById(ticketId);
+        if (ticket == null) {
             throw exception(TICKET_NOT_EXISTS);
         }
-        // 2. CAS 条件更新：只有当前状态是「已分配」时才更新为「处理中」，并写入接单时间
+        // 2. 校验接单人：已分派处理人时，只有被分派的处理人可以接单。
+        //    历史工单（assignee_id 为空）不校验，避免分派功能上线前创建的工单无法接单。
+        if (ticket.getAssigneeId() != null && !Objects.equals(ticket.getAssigneeId(), userId)) {
+            throw exception(TICKET_NOT_ASSIGNEE);
+        }
+        // 3. CAS 条件更新：只有当前状态是「已分配」时才更新为「处理中」，并写入接单时间
         //    重复接单 / 并发接单时只有一次能成功，其余抛 TICKET_STATUS_CHANGED（设计文档 §6.3/§6.8.3）
-        //    注意：userId 目前在 Task 4 只用于日志（审计字段按登录用户自动填充）；
-        //    「只能是分派人接单」的权限校验在 Task 5 的接单接口里做（届时 assigneeId 才有值）
+        //    注意：userId 除了上面的身份校验外不落库（审计字段按登录用户自动填充）
         log.debug("[acceptTicket][工单({}) 由用户({}) 接单]", ticketId, userId);
         LocalDateTime acceptedTime = LocalDateTime.now();
         int updateCount = ticketMapper.accept(ticketId, acceptedTime);
         if (updateCount == 0) {
             throw exception(TICKET_STATUS_CHANGED);
         }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void assignTicket(Long ticketId, Long assigneeUserId, Long operatorUserId) {
+        // 1. 校验工单与流程实例
+        TicketDO ticket = validateTicketWithFlow(ticketId);
+        // 2. 校验处理人：必须存在且启用，否则流程会分给一个不可用的处理人
+        AdminUserRespDTO assignee = adminUserApi.getUser(assigneeUserId);
+        if (assignee == null || CommonStatusEnum.isDisable(assignee.getStatus())) {
+            throw exception(TICKET_ASSIGNEE_INVALID);
+        }
+        // 3. 找到「分派」节点的待办任务（重复分派 / 已进入处理节点时找不到）
+        Task assignTask = getRunningTask(ticket, TicketFlowService.TASK_DEFINE_KEY_ASSIGN, "分派");
+        // 4. 覆盖「处理」节点的审批人自选变量：基座 validateAndSetNextAssignees 在变量已存在时
+        //    「不允许覆盖」（例如处理人退回分派节点后重新分派给别人，变量里还留着旧处理人），
+        //    所以这里先写成本次选定的处理人，保证重新分派真的生效
+        overrideHandleAssignees(ticket, assigneeUserId);
+        // 5. 审批通过分派任务 + 指定处理节点审批人（handle 节点 candidateStrategy=34 审批人自选，必须传）
+        bpmTaskUpdateService.approveTask(operatorUserId, new BpmTaskApproveReqVO()
+                .setId(assignTask.getId())
+                .setReason(StrUtil.format("分派给用户({})", assigneeUserId))
+                .setNextAssignees(Map.of(TicketFlowService.TASK_DEFINE_KEY_HANDLE, List.of(assigneeUserId))));
+        // 6. 写回工单处理人（Task 4 留下的「assignee_id 没有写入方」在这里补齐），并清空上一次的接单时间
+        ticketMapper.assign(ticketId, assigneeUserId);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void completeTicket(Long ticketId, Long operatorUserId) {
+        // 1. 校验工单与流程实例
+        TicketDO ticket = validateTicketWithFlow(ticketId);
+        // 2. 找到「处理」节点的待办任务
+        Task handleTask = getRunningTask(ticket, TicketFlowService.TASK_DEFINE_KEY_HANDLE, "处理");
+        // 3. 审批通过处理任务 → 验收节点任务创建（监听器投影为 3 待验收）
+        bpmTaskUpdateService.approveTask(operatorUserId, new BpmTaskApproveReqVO()
+                .setId(handleTask.getId()).setReason("处理完成"));
+        // 4. 写解决时间（SLA 按解决停表）：要求此刻工单已被投影为 3 待验收，见 TicketMapper#resolve
+        int resolveCount = ticketMapper.resolve(ticketId, LocalDateTime.now());
+        if (resolveCount == 0) {
+            // 状态投影是监听器同步完成的，理论上不会走到这里；记录日志便于排查乱序，不影响流程
+            log.warn("[completeTicket][工单({}) 状态未投影为待验收，跳过写解决时间]", ticketId);
+        }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void approveAcceptance(Long ticketId, Long operatorUserId) {
+        // 1. 校验工单与流程实例
+        TicketDO ticket = validateTicketWithFlow(ticketId);
+        // 2. 找到「验收」节点的待办任务
+        Task acceptTask = getRunningTask(ticket, TicketFlowService.TASK_DEFINE_KEY_ACCEPT, "验收");
+        // 3. 审批通过验收任务：显式写 PROCESS_OUTCOME=APPROVED（而不是省略走默认分支）——
+        //    万一流转变量里残留了 OUTCOME_REJECTED（例如历史版本用网关驳回、或人工改过变量），
+        //    省略不传会让网关一直回到处理人；显式覆盖才能保证「验收通过」一定结束流程。
+        //    → BpmProcessInstanceStatusEvent(APPROVE) → 监听器把工单置为 4 已关闭 + 关闭时间
+        bpmTaskUpdateService.approveTask(operatorUserId, new BpmTaskApproveReqVO()
+                .setId(acceptTask.getId()).setReason("验收通过")
+                .setVariables(Map.of(TicketFlowService.VARIABLE_OUTCOME, TicketFlowService.OUTCOME_APPROVED)));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void rejectAcceptance(Long ticketId, Long operatorUserId, String reason) {
+        // 1. 校验工单与流程实例
+        TicketDO ticket = validateTicketWithFlow(ticketId);
+        // 2. 找到「验收」节点的待办任务
+        Task acceptTask = getRunningTask(ticket, TicketFlowService.TASK_DEFINE_KEY_ACCEPT, "验收");
+        // 3. 驳回：基座按 BPMN 的 rejectReturnTaskId=handle 退回处理人（新建 handle 任务）
+        //    → 监听器把工单从 3 待验收 拉回 2 处理中
+        bpmTaskUpdateService.rejectTask(operatorUserId, new BpmTaskRejectReqVO()
+                .setId(acceptTask.getId()).setReason(reason));
+        // 4. 清空解决时间，SLA 恢复计时（设计文档 §6.4：驳回回到处理中时继续计时）
+        ticketMapper.clearResolvedTime(ticketId);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void rejectAssignment(Long ticketId, Long operatorUserId, String reason) {
+        // 1. 校验工单与流程实例
+        TicketDO ticket = validateTicketWithFlow(ticketId);
+        // 2. 找到「处理」节点的待办任务
+        Task handleTask = getRunningTask(ticket, TicketFlowService.TASK_DEFINE_KEY_HANDLE, "处理");
+        // 3. 驳回：基座按 BPMN 的 rejectReturnTaskId=assign 退回分派节点（新建 assign 任务）
+        //    → 监听器把工单投影为 1 已分配
+        bpmTaskUpdateService.rejectTask(operatorUserId, new BpmTaskRejectReqVO()
+                .setId(handleTask.getId()).setReason(reason));
+        // 4. 清空处理人与接单时间：回到「已分配」等重新分派，避免把旧处理人当成当前处理人
+        ticketMapper.clearAssignee(ticketId);
+    }
+
+    // ========== 流程任务相关的工具方法 ==========
+
+    /**
+     * 覆盖「处理」节点的审批人自选变量
+     *
+     * 基座 {@code BpmTaskUpdateServiceImpl#validateAndSetNextAssignees} 的逻辑是「如果当前节点已经存在审批人，
+     * 则不允许覆盖」（场景：并行节点后再次进入审批人自选节点，避免把已选的人冲掉）。但对工单场景，
+     * 「处理人退回 → 重新分派」时旧处理人还留在变量里，不覆盖就会把工单再分给旧处理人——所以这里主动覆盖。
+     *
+     * 变量名与结构复用基座的 {@code BpmnVariableConstants#PROCESS_INSTANCE_VARIABLE_APPROVE_USER_SELECT_ASSIGNEES}
+     * （{@code Map<taskDefinitionKey, List<userId>>}），不引基座常量以外的东西。
+     *
+     * @param ticket         工单
+     * @param assigneeUserId 本次选定的处理人
+     */
+    private void overrideHandleAssignees(TicketDO ticket, Long assigneeUserId) {
+        Map<String, List<Long>> approveUserSelectAssignees = new HashMap<>();
+        approveUserSelectAssignees.put(TicketFlowService.TASK_DEFINE_KEY_HANDLE, List.of(assigneeUserId));
+        bpmProcessInstanceUpdateService.updateProcessInstanceVariables(ticket.getProcessInstanceId(),
+                Map.of(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_APPROVE_USER_SELECT_ASSIGNEES,
+                        approveUserSelectAssignees));
+    }
+
+    /**
+     * 校验工单存在且已启动流程
+     *
+     * @param ticketId 工单编号
+     * @return 工单
+     */
+    private TicketDO validateTicketWithFlow(Long ticketId) {
+        TicketDO ticket = ticketMapper.selectById(ticketId);
+        if (ticket == null) {
+            throw exception(TICKET_NOT_EXISTS);
+        }
+        if (StrUtil.isEmpty(ticket.getProcessInstanceId())) {
+            throw exception(TICKET_FLOW_NOT_STARTED);
+        }
+        return ticket;
+    }
+
+    /**
+     * 查询工单流程实例下指定节点的待办任务
+     *
+     * 一个工单只有一个流程实例，且各节点是串行的，正常情况下最多 1 条运行中的任务；
+     * 取第 1 条避免脏数据（多实例、重复部署后残留）导致异常。
+     *
+     * @param ticket          工单
+     * @param taskDefineKey   任务节点标识
+     * @param taskDefineName  任务节点名称（错误提示用）
+     * @return 待办任务
+     */
+    private Task getRunningTask(TicketDO ticket, String taskDefineKey, String taskDefineName) {
+        List<Task> tasks = bpmTaskQueryService.getRunningTaskListByProcessInstanceId(
+                ticket.getProcessInstanceId(), null, taskDefineKey);
+        if (CollUtil.isEmpty(tasks)) {
+            throw exception(TICKET_FLOW_TASK_NOT_EXISTS, taskDefineName);
+        }
+        return tasks.get(0);
     }
 
     /**

@@ -121,6 +121,79 @@ public class TicketMapperTest extends BaseDbUnitTest {
     }
 
     @Test
+    public void testAssign() {
+        // mock 数据：已分配 + 已接单的旧处理人
+        TicketDO ticket = buildTicket("T202612260016");
+        ticket.setStatus(TicketStatusEnum.ASSIGNED.getStatus());
+        ticket.setAssigneeId(100L);
+        ticket.setAcceptedTime(LocalDateTime.of(2026, 12, 26, 9, 0));
+        ticketMapper.insert(ticket);
+        // 调用：重新分派给 200
+        assertEquals(1, ticketMapper.assign(ticket.getId(), 200L));
+        TicketDO assigned = ticketMapper.selectById(ticket.getId());
+        assertEquals(200L, assigned.getAssigneeId());
+        // 断言：接单时间被清空（重新分派后需要重新接单）
+        assertNull(assigned.getAcceptedTime());
+        // 调用：已关闭的工单不能被改写（终态保护）
+        ticket.setStatus(TicketStatusEnum.CLOSED.getStatus());
+        ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setStatus(TicketStatusEnum.CLOSED.getStatus()));
+        assertEquals(0, ticketMapper.assign(ticket.getId(), 300L));
+        assertEquals(200L, ticketMapper.selectById(ticket.getId()).getAssigneeId());
+    }
+
+    @Test
+    public void testClearAssignee() {
+        // mock 数据：处理中，有处理人与接单时间
+        TicketDO ticket = buildTicket("T202612260017");
+        ticket.setStatus(TicketStatusEnum.PROCESSING.getStatus());
+        ticket.setAssigneeId(100L);
+        ticket.setAcceptedTime(LocalDateTime.of(2026, 12, 26, 9, 0));
+        ticketMapper.insert(ticket);
+        // 调用
+        assertEquals(1, ticketMapper.clearAssignee(ticket.getId()));
+        TicketDO cleared = ticketMapper.selectById(ticket.getId());
+        assertNull(cleared.getAssigneeId());
+        assertNull(cleared.getAcceptedTime());
+        // 断言：状态不变（状态由流程投影负责）
+        assertEquals(TicketStatusEnum.PROCESSING.getStatus(), cleared.getStatus());
+    }
+
+    @Test
+    public void testResolve() {
+        // mock 数据：待验收
+        TicketDO ticket = buildTicket("T202612260018");
+        ticket.setStatus(TicketStatusEnum.PENDING_ACCEPT.getStatus());
+        ticketMapper.insert(ticket);
+        LocalDateTime resolvedTime = LocalDateTime.of(2026, 12, 26, 11, 0);
+        // 调用：待验收 → 写解决时间
+        assertEquals(1, ticketMapper.resolve(ticket.getId(), resolvedTime));
+        assertEquals(resolvedTime, ticketMapper.selectById(ticket.getId()).getResolvedTime());
+        // 调用：非「待验收」状态不写（避免误写）
+        TicketDO processing = buildTicket("T202612260019");
+        processing.setStatus(TicketStatusEnum.PROCESSING.getStatus());
+        ticketMapper.insert(processing);
+        assertEquals(0, ticketMapper.resolve(processing.getId(), resolvedTime));
+        assertNull(ticketMapper.selectById(processing.getId()).getResolvedTime());
+    }
+
+    @Test
+    public void testClearResolvedTime() {
+        // mock 数据：处理中（验收驳回后的投影状态），残留解决时间
+        TicketDO ticket = buildTicket("T202612260020");
+        ticket.setStatus(TicketStatusEnum.PROCESSING.getStatus());
+        ticketMapper.insert(ticket);
+        ticketMapper.resolve(ticket.getId(), LocalDateTime.now()); // 状态不对，写不进去
+        ticketMapper.updateById(new TicketDO().setId(ticket.getId())
+                .setResolvedTime(LocalDateTime.of(2026, 12, 26, 11, 0)));
+        // 调用
+        assertEquals(1, ticketMapper.clearResolvedTime(ticket.getId()));
+        assertNull(ticketMapper.selectById(ticket.getId()).getResolvedTime());
+        // 调用：幂等（已为空，命中 1 行也无副作用）
+        assertEquals(1, ticketMapper.clearResolvedTime(ticket.getId()));
+        assertNull(ticketMapper.selectById(ticket.getId()).getResolvedTime());
+    }
+
+    @Test
     public void testInsert_duplicateTicketNo() {
         // 准备参数：两条相同 ticketNo 的工单
         ticketMapper.insert(buildTicket("T202612260002"));
