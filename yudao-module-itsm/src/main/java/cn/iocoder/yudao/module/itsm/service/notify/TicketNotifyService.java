@@ -44,6 +44,9 @@ public interface TicketNotifyService {
      * 通知工单被退回：发给「需要重新处理的人」——
      * 验收驳回（已回到处理中）发给处理人；处理人退回分派节点（处理人已清空）发给提交人
      *
+     * 说明：实施文档 §7.3 的模板表写「工单被退回 → 提交人」，这里的接收人规则是**有意偏离**
+     * （Task 8 评审 ruling「keep the assignee」）：验收驳回时提交人就是刚点驳回的人，真正要返工的是处理人。
+     *
      * @param ticket 工单
      * @param reason 退回原因（可空）
      */

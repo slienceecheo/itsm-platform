@@ -76,6 +76,26 @@ public class TicketNotifyTemplateSqlTest extends BaseMockitoUnitTest {
         }
     }
 
+    @Test
+    public void testInsertsAreIdempotentGuardedByNotExists() throws Exception {
+        // 基座 system_notify_template 只有主键、code 上没有唯一约束（见 sql/mysql/ruoyi-vue-pro.sql），
+        // 所以防重必须写在 SQL 里：每条 INSERT 都必须是 INSERT ... SELECT ... WHERE NOT EXISTS (code = ...)。
+        // 一旦有人改回普通 INSERT ... VALUES，重跑脚本就会插出重复模板（站内信会发两份），这里直接失败。
+        String sql = loadSql();
+        for (TicketNotifyTemplateEnum template : TicketNotifyTemplateEnum.values()) {
+            int codeIndex = sql.indexOf("'" + template.getCode() + "'");
+            int statementStart = sql.lastIndexOf("INSERT INTO", codeIndex);
+            int statementEnd = sql.indexOf(";", codeIndex);
+            String statement = sql.substring(statementStart, statementEnd);
+            String normalized = statement.replaceAll("\\s+", " ");
+            assertTrue(!normalized.contains(") VALUES ("),
+                    "模板 " + template.getCode() + " 必须用 INSERT ... SELECT 而不能用 VALUES：" + statement);
+            assertTrue(normalized.contains("WHERE NOT EXISTS (SELECT 1 FROM `system_notify_template` WHERE `code` = '"
+                            + template.getCode() + "')"),
+                    "模板 " + template.getCode() + " 缺少 NOT EXISTS 防重：" + statement);
+        }
+    }
+
     /**
      * 读取 SQL 中某个模板声明的参数名集合
      */
