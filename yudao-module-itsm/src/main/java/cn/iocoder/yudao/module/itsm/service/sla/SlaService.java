@@ -21,9 +21,13 @@ public interface SlaService {
      * 扫描条件（**排除 3 待验收 / 4 已关闭**，即待验收期间暂停、关闭后不再计时）：
      * 1. 已超时：{@code sla_due_time < now} 且 {@code sla_status <> 2} → {@code sla_status = 2} + 通知；
      * 2. 即将超时：{@code sla_due_time ∈ [now, now + warn]} 且 {@code sla_status = 0} → {@code sla_status = 1} + 通知；
-     *    其中 warn 取自工单匹配的 SLA 规则（{@code warn_minutes_before}），无匹配规则时用默认值。
+     *    其中 warn 取自工单匹配的 SLA 规则（{@code warn_minutes_before}）。
      *
-     * 分批：每批 {@code SLA_SCAN_BATCH_SIZE} 条（按 id 游标翻页，避免 LIMIT OFFSET 深分页），
+     * 预警依赖规则：**无匹配规则（或该规则 {@code warn_minutes_before <= 0}，或没有任何
+     * {@code warn_minutes_before > 0} 的规则）时不发预警**；超时仍由 scanOverdue 处理（超时只看
+     * {@code sla_due_time < now}，不依赖规则，规则被删后已有截止时间的工单照样会标记超时）。
+     *
+     * 分批：每批 {@code yudao.itsm.sla.scan-batch-size} 条（默认 200，按 id 游标翻页，避免 LIMIT OFFSET 深分页），
      * 循环扫描直到没有候选（有最大批次保护）。
      *
      * @param now 扫描时间（便于测试注入；为 null 时取当前时间）

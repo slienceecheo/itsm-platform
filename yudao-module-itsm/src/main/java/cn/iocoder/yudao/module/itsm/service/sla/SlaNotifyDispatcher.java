@@ -12,7 +12,9 @@ import org.springframework.stereotype.Component;
  *
  * 防重设计（设计文档 §6.4）分三层：
  * 1. 第一层（最可靠）：SLA 状态用 CAS 条件更新，多实例同时扫描也只有一个实例能把状态改成功；
- * 2. 第二层：{@link Lock4j}（lock4j-redisson）按工单加锁，锁住「通知」这一步，防止同一张工单被并发通知；
+ * 2. 第二层：{@link Lock4j}（lock4j-redisson）按「工单 + 通知级别」加锁，锁住「通知」这一步，
+ *    防止同一张工单的同一级别被并发通知；级别进 key 是必须的——预警（warning）和超时（overdue）
+ *    是同一张工单的两次独立通知，若共用一把锁，后到的那次会抢锁失败（acquireTimeout=0）被丢弃；
  * 3. 第三层：Redis「已通知」标记 {@code itsm:sla:notified:{ticketId}:{level}}，同一级别只通知一次
  *    （即使 sla_status 被重置回 0 再扫一遍，也不会重复通知）。
  *
@@ -36,10 +38,14 @@ public class SlaNotifyDispatcher {
     /**
      * 分发一条 SLA 通知：先占「已通知」标记，再发送
      *
+     * 锁 key 包含工单编号 + 通知级别（{@code #ticket.id + ':' + #level.getLevel()}）：
+     * 同一张工单的 warning 与 overdue 是两次独立通知，不能互相争抢同一把锁。
+     *
      * @param ticket 工单（slaStatus 已被置为目标级别）
      * @param level  通知级别
      */
-    @Lock4j(keys = {"#ticket.id"}, expire = NOTIFY_LOCK_EXPIRE_MILLIS, acquireTimeout = 0)
+    @Lock4j(keys = {"#ticket.id + ':' + #level.getLevel()"}, expire = NOTIFY_LOCK_EXPIRE_MILLIS,
+            acquireTimeout = 0)
     public void dispatch(TicketDO ticket, SlaNotifyLevelEnum level) {
         // 1. 已通知标记：同一工单 + 同一级别只通知一次
         if (!markNotifiedIfAbsent(ticket.getId(), level)) {

@@ -11,10 +11,12 @@ import org.mockito.Mock;
 import java.lang.reflect.Method;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -35,12 +37,62 @@ public class SlaNotifyDispatcherTest extends BaseMockitoUnitTest {
 
     @Test
     public void testDispatch_lock4jAnnotation() throws NoSuchMethodException {
-        // 断言：通知方法上有基座 @Lock4j（keys 按工单编号加锁），不是自研锁
+        // 断言：通知方法上有基座 @Lock4j（不是自研锁），锁 key 表达式包含工单编号 + 通知级别
         Method method = SlaNotifyDispatcher.class.getMethod("dispatch", TicketDO.class, SlaNotifyLevelEnum.class);
         Lock4j lock4j = method.getAnnotation(Lock4j.class);
         assertNotNull(lock4j);
-        assertEquals("#ticket.id", lock4j.keys()[0]);
+        assertEquals(1, lock4j.keys().length);
+        assertEquals("#ticket.id + ':' + #level.getLevel()", lock4j.keys()[0]);
         assertEquals(SlaNotifyDispatcher.NOTIFY_LOCK_EXPIRE_MILLIS, lock4j.expire());
+        assertEquals(0, lock4j.acquireTimeout());
+    }
+
+    @Test
+    public void testDispatch_lockKeyDiffersByLevel() throws NoSuchMethodException {
+        // 场景：同一张工单的 warning 与 overdue 是两次独立通知，锁 key 必须不同，否则会互相争抢导致某次被丢弃
+        Method method = SlaNotifyDispatcher.class.getMethod("dispatch", TicketDO.class, SlaNotifyLevelEnum.class);
+        Lock4j lock4j = method.getAnnotation(Lock4j.class);
+        TicketDO ticket = buildTicket(10L);
+
+        // 用与 lock4j DefaultLockKeyBuilder 相同的方式（SpEL + 参数名发现）求值锁 key
+        String warningKey = evaluateLockKey(lock4j.keys()[0], method, ticket, SlaNotifyLevelEnum.WARNING);
+        String overdueKey = evaluateLockKey(lock4j.keys()[0], method, ticket, SlaNotifyLevelEnum.OVERDUE);
+
+        // 断言：key 形如 {ticketId}:{level}，两个级别得到不同的 key
+        assertEquals("10:warning", warningKey);
+        assertEquals("10:overdue", overdueKey);
+        assertNotEquals(warningKey, overdueKey);
+    }
+
+    @Test
+    public void testDispatch_sameTicket_bothLevelsNotified() {
+        // 场景：同一张工单先预警、再升级为超时 → 两次通知各自独立成功（标记 key 不同、锁 key 不同）
+        TicketDO ticket = buildTicket(10L);
+        when(slaNotifiedMarker.markIfAbsent(10L, SlaNotifyLevelEnum.WARNING)).thenReturn(true);
+        when(slaNotifiedMarker.markIfAbsent(10L, SlaNotifyLevelEnum.OVERDUE)).thenReturn(true);
+
+        // 调用：先 warning 再 overdue
+        dispatcher.dispatch(ticket, SlaNotifyLevelEnum.WARNING);
+        dispatcher.dispatch(ticket, SlaNotifyLevelEnum.OVERDUE);
+
+        // 断言：两次都通知了
+        verify(slaNotifier).notify(ticket, SlaNotifyLevelEnum.WARNING);
+        verify(slaNotifier).notify(ticket, SlaNotifyLevelEnum.OVERDUE);
+        verify(slaNotifier, times(2)).notify(any(TicketDO.class), any(SlaNotifyLevelEnum.class));
+    }
+
+    /**
+     * 按 lock4j {@code DefaultLockKeyBuilder#getSpelDefinitionKey} 的求值方式计算 SpEL 锁 key：
+     * {@code MethodBasedEvaluationContext(目标对象, 方法, 实参, DefaultParameterNameDiscoverer)}，
+     * 参数名来自 {@code -parameters} 编译参数，表达式里用 {@code #参数名} 引用实参。
+     */
+    private static String evaluateLockKey(String spel, Method method, Object... args) {
+        // 直接复用 Spring 的 MethodBasedEvaluationContext：与 lock4j 内部一致
+        var evaluationContext = new org.springframework.context.expression.MethodBasedEvaluationContext(
+                new SlaNotifyDispatcher(), method, args,
+                new org.springframework.core.DefaultParameterNameDiscoverer());
+        return new org.springframework.expression.spel.standard.SpelExpressionParser()
+                .parseExpression(spel).getValue(evaluationContext, String.class);
     }
 
     @Test
