@@ -3,6 +3,8 @@ package cn.iocoder.yudao.module.itsm.dal.mysql;
 import cn.iocoder.yudao.framework.mybatis.core.mapper.BaseMapperX;
 import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
+import cn.iocoder.yudao.module.itsm.dal.mysql.dto.TicketReportGroupCountDTO;
+import cn.iocoder.yudao.module.itsm.dal.mysql.dto.TicketReportSlaStatDTO;
 import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -310,5 +312,94 @@ public interface TicketMapper extends BaseMapperX<TicketDO> {
                         .notIn(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus(),
                                 TicketStatusEnum.CLOSED.getStatus()));
     }
+
+    // ========== 报表统计（Task 10，实施文档 §8.1） ==========
+
+    /*
+     * 说明（与 selectPageByDeferredJoin 一致）：
+     * - 注解 @Select SQL 不走 MyBatis-Plus 逻辑删除自动拼接，tenant_id + deleted = 0 都显式写上；
+     *   租户条件用 tenantId 入参传入（TenantContextHolder.getRequiredTenantId()），不依赖基座租户拦截器改写，
+     *   这样在 BaseDbUnitTest 切片（不装租户拦截器）里也能验证租户隔离；
+     * - 排序都带第二排序键（状态值 / 分类编号 / 处理人编号）保证结果稳定；
+     * - 结果列别名用 snake_case（group_id / group_name / count），由 map-underscore-to-camel-case 映射到 DTO。
+     */
+
+    /**
+     * 按状态分组统计工单数（只返回有工单的状态；0 条的状态由 Service 补齐，保证 0..4 固定 5 行）
+     *
+     * @param tenantId 租户编号
+     * @return 分组计数（groupId = status）
+     */
+    @Select("SELECT status AS group_id, COUNT(*) AS count FROM itsm_ticket "
+            + "WHERE tenant_id = #{tenantId} AND deleted = 0 GROUP BY status ORDER BY status ASC")
+    List<TicketReportGroupCountDTO> selectCountGroupByStatus(@Param("tenantId") Long tenantId);
+
+    /**
+     * 按分类分组统计工单数（含未分类 category_id IS NULL 的分组）
+     *
+     * 分类名经 LEFT JOIN itsm_ticket_category 拼接；连接条件限定同一租户且未删除，
+     * 分类不存在 / 已逻辑删除 / 属于其它租户时 groupName 为 null（不跨租户泄露分类名）。
+     * 按数量倒序；数量相同时按分类编号升序（未分类即 category_id 为 NULL 的分组，其相对位置由数据库对 NULL 的排序规则决定，
+     * MySQL / H2 的 ASC 会把 NULL 排最前，因此调用方不应依赖数量相同的行之间的相对顺序）。
+     *
+     * @param tenantId 租户编号
+     * @return 分组计数（groupId = category_id，groupName = 分类名）
+     */
+    @Select("SELECT t.category_id AS group_id, MAX(c.name) AS group_name, COUNT(*) AS count "
+            + "FROM itsm_ticket t "
+            + "LEFT JOIN itsm_ticket_category c ON c.id = t.category_id "
+            + "AND c.tenant_id = t.tenant_id AND c.deleted = 0 "
+            + "WHERE t.tenant_id = #{tenantId} AND t.deleted = 0 "
+            + "GROUP BY t.category_id "
+            + "ORDER BY count DESC, t.category_id ASC")
+    List<TicketReportGroupCountDTO> selectCountGroupByCategory(@Param("tenantId") Long tenantId);
+
+    /**
+     * 按处理人分组统计工单数（未分配 assignee_id IS NULL 的工单不计入）
+     *
+     * 按数量倒序，数量相同按处理人编号升序；取前 limit 条（LIMIT 直接写在 SQL 里，与
+     * {@link #selectPageByDeferredJoin} 的写法一致，H2 MySQL 模式 / MySQL 8 均可用）。
+     *
+     * @param tenantId 租户编号
+     * @param limit    最多返回条数（调用方保证 >= 1）
+     * @return 分组计数（groupId = assignee_id）
+     */
+    @Select("SELECT assignee_id AS group_id, COUNT(*) AS count FROM itsm_ticket "
+            + "WHERE tenant_id = #{tenantId} AND deleted = 0 AND assignee_id IS NOT NULL "
+            + "GROUP BY assignee_id ORDER BY count DESC, assignee_id ASC LIMIT #{limit}")
+    List<TicketReportGroupCountDTO> selectCountGroupByAssignee(@Param("tenantId") Long tenantId,
+                                                               @Param("limit") int limit);
+
+    /**
+     * SLA 达成统计（已关闭且有 SLA 的工单）
+     *
+     * 口径（设计文档 §6.4，SLA 按解决停表）：
+     * 分母 = status = 4 且 sla_due_time 非空的工单数；
+     * 分子 = 其中 resolved_time 非空且 resolved_time <= sla_due_time 的工单数。
+     * 聚合函数在无匹配行时仍返回 1 行（total = 0，achieved = 0）。
+     *
+     * @param tenantId 租户编号
+     * @return 分母与分子
+     */
+    @Select("SELECT COUNT(*) AS total, "
+            + "COALESCE(SUM(CASE WHEN resolved_time IS NOT NULL AND resolved_time <= sla_due_time THEN 1 ELSE 0 END), 0) AS achieved "
+            + "FROM itsm_ticket "
+            + "WHERE tenant_id = #{tenantId} AND deleted = 0 "
+            + "AND status = 4 AND sla_due_time IS NOT NULL")
+    TicketReportSlaStatDTO selectSlaAchieveStat(@Param("tenantId") Long tenantId);
+
+    /**
+     * 平均处理时长（秒）：有解决时间（resolved_time 非空）的工单，AVG(resolved_time - create_time)
+     *
+     * 用 TIMESTAMPDIFF(SECOND, ...) 在 SQL 侧求平均（避免把全量时间逐行取回 Java），除以 60.0 在 Service 换算成分钟。
+     * 无匹配行时 AVG 返回 null → 由 Service 归零。
+     *
+     * @param tenantId 租户编号
+     * @return 平均解决耗时（秒）；没有已解决工单时为 null
+     */
+    @Select("SELECT AVG(TIMESTAMPDIFF(SECOND, create_time, resolved_time)) "
+            + "FROM itsm_ticket "
+            + "WHERE tenant_id = #{tenantId} AND deleted = 0 AND resolved_time IS NOT NULL")
+    Double selectAvgResolveSeconds(@Param("tenantId") Long tenantId);
 
 }
