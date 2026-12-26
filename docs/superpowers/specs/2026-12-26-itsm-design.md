@@ -17,7 +17,9 @@
 是校招 JD 关键词密度最高的一类业务系统（12+ 关键词：Flowable、SLA、MQ、ES、Redis、RBAC、数据权限、
 定时任务、WebSocket、分页优化、幂等、多租户）。
 
-**核心原则**：通用能力用基座，复杂业务自己写。README 里必须有一节明确写清「哪些是基座的，哪些是自研的」——
+**核心原则**：通用能力用基座，复杂业务自己写。**底座能提供的（幂等、限流、锁、多租户、RBAC）
+一律用底座，不重复造**；自研的只有底座没有的业务逻辑（工单状态投影、SLA、搜索适配、缓存击穿、
+延迟关联、CAS 更新）。README 里必须有一节明确写清「哪些是基座的，哪些是自研的」——
 这是面试官问到的第一个问题，也是这个项目最大的风险（「这是芋道自带的」）。
 
 ---
@@ -48,26 +50,29 @@
 
 ### 广度从哪里来（JD 关键词 → 覆盖它的地方）
 
-**这是这个项目的意义所在**：不是功能多，是**每一个 JD 关键词都有一条真实代码路径**。
+**原则：底座提供的能力就用底座，不重复造。** 这张表标清楚每一条**谁在承重**——
+「自研」= 我自己写的代码路径，「底座」= 配置后直接可用（不算自研，简历上只能如实说「用了基座」）。
 
-| JD 关键词 | 在哪里 | 谁写的 |
+| JD 关键词 | 谁在承重 | 说明 |
 |---|---|---|
-| 工作流引擎 / Flowable | 工单流程定义 + `TicketFlowListener` 状态投影 + 接单 | **自研**（引擎是基座） |
-| SLA | 双计时口径 + Quartz `JobHandler` 扫描 + 通知 | **自研** |
-| 全文搜索 | `TicketSearchService` 双实现（db/es）+ 可开关 | **自研** |
-| MQ 异步 | `gateway.itsm.mq.mode` 三选一（local/redis/rabbitmq） | **自研**（通道是基座） |
-| Redis | 详情缓存 + 击穿保护 + 幂等键 + Redisson 锁 | **自研** |
-| RBAC / 数据权限 | 三级可见范围 + 自定义 `DataPermissionRule` | **自研**（RBAC 是基座） |
-| 多租户 | `tenant_id` + 基座 tenant 拦截器 | 基座 |
-| 定时任务 | Quartz `JobHandler`（SLA 扫描） | **自研** |
-| 分页优化 | 延迟关联（deferred join）+ 复合索引 | **自研** |
-| 幂等 | 幂等键（Redis SETNX）+ CAS 条件更新 | **自研** |
-| 报表 | 统计 SQL + EasyExcel 导出 | **自研** |
-| WebSocket / SSE | 基座 SSE（可选） | 基座 |
-| 缓存一致性 | 写时删 key + 短 TTL | **自研** |
+| 工作流引擎 / Flowable | 引擎=底座；**流程定义 + 状态投影监听器 + 接单动作=自研** | 自研那部分在 `yudao-module-itsm` |
+| SLA | **自研** | 双计时口径 + 扫描 + 通知 + 部门负责人解析 |
+| 全文搜索 | 框架=底座（ES starter）；**双实现 + 开关=自研** | `TicketSearchService` |
+| MQ 异步 | 通道=底座（`RedisMQTemplate` / RabbitMQ）；**事件设计 + 消费者=自研** | `gateway.itsm.mq.mode` 三选一 |
+| Redis 缓存 | **自研** | 详情缓存 + 击穿保护 + 写时删 key |
+| RBAC | **底座**（`system` 模块） | 不重复写；只在它上面挂菜单/权限 |
+| 数据权限 | 框架=底座（`@DataPermission`）；**三级可见范围的规则=自研** | 自定义 `DataPermissionRule`（OR 条件） |
+| 多租户 | **底座**（`TenantBaseDO` + `@TenantIgnore`） | 工单表带 `tenant_id` 即可 |
+| 定时任务 | 容器=底座（Quartz `JobHandler`）；**扫描逻辑=自研** | |
+| 分页优化 | 分页封装=底座；**延迟关联 SQL=自研** | 自写 Mapper 查询 |
+| **幂等** | **底座**（`@Idempotent` 注解 + `IdempotentRedisDAO`） | **不自己写 SETNX**；用底座注解 + 选 key resolver |
+| 并发控制 | **自研** | CAS 条件更新（`WHERE status = ?`）——这是防御并发改乱状态，不是幂等 |
+| 报表 | Excel 封装=底座（EasyExcel）；**统计 SQL + 导出列=自研** | |
+| SSE | **底座**（`SseController` / `SseSenderApi`） | 可选，不自己起 WebSocket |
+| 缓存一致性 | **自研** | 写时删 key + 短 TTL |
 
-**如果某一块只是「配置了基座」，它不是广度**——广度 = 有一份你自己写的、能讲清取舍的代码。
-上表里标「自研」的，就是简历上能写的。
+**「自研」= 有一段自己能讲清取舍的代码；「底座」= 配置后用。** 不要给自己写的东西贴「用了 XX 技术」的标签，
+也别把底座的功劳写成自己的——**面试官一问就穿**。README 必须有一节「哪些是基座的、哪些是自研的」。
 
 ---
 
@@ -237,7 +242,9 @@
   - 已超时：`sla_due_time < now` 且状态不在（3,4）
 - **超时动作（已定）**：只改 `sla_status` + 通知处理人及其**部门负责人**（`AdminUserApi` 取 `dept.leaderUserId`），
   **不自动改派**（改派会污染「按处理人排行」的报表口径）
-- **幂等**：Redisson `RLock`（或 `Redis SETNX`）标记「已通知」，避免重复通知、多实例只触发一次
+- **防重通知**：底座的 `@Lock4j`（lock4j-redisson，`RedissonClient` 可用）锁住「通知」那一步 +
+  Redis 里「已通知」标记（`itsm:sla:notified:{ticketId}:{level}`）——避免重复通知、多实例只触发一次。
+  Quartz 的 `@DisallowConcurrentExecution` 已经防了同一实例内并发
 - **分批**：`LIMIT` 分批（避免一次扫全部）
 - **不做延迟队列**：定时扫描为主；延迟队列是可选增强，时间不够就不做
 
@@ -279,8 +286,8 @@
 **为什么**：工单详情是读多写少（列表点进去看），且 join 了分类/用户/附件/评论。每次走 DB 的 N+1 查询很贵。
 **做法**（自研，在 `yudao-module-itsm`）：
 - `TicketCacheService`：`get(ticketId)` 先查 Redis（key `itsm:ticket:{id}`，TTL 5min），miss 再查 DB 回填
-- **击穿保护**：miss 时用 Redisson 的 `RLock`（或 `tryLock` + 二次检查）保证只有一个请求回源，
-  其余短暂等待/直接返回旧值 —— 避免同一时刻 100 个请求一起打 DB
+- **击穿保护**：miss 时用底座的 `@Lock4j`（lock4j-redisson）锁住 `itsm:ticket:lock:{id}` 回源，
+  拿到锁后**二次检查缓存**（double-check），保证只有一个请求打到 DB；其余等锁或直接返回旧值
 - **写时失效**：工单状态变更/评论/分派 → 删 key（不是更新，删了下次读重建，避免脏数据）
 - **穿透**：查不到的 id 也缓存一个空值（短 TTL 30s），防恶意刷不存在的 ID
 - **一致性**：接受「删除后下一次读可能拿到旧值」（短 TTL 兜底）——工单不是金融数据
@@ -301,11 +308,27 @@ JOIN (SELECT id FROM itsm_ticket WHERE tenant_id = ? AND status = ? ORDER BY id 
 
 **另一个**：`WHERE status = ? AND priority = ?` 的复合索引 `idx_status_priority` 已经在表设计里。
 
-### 6.8.3 幂等与并发控制——补上的广度项
+### 6.8.3 幂等与并发控制
 
-- 创建工单：`ticket_no` 唯一约束 + 客户端幂等键（`X-Idempotency-Key`，Redis `SETNX` 60s）防重复提交
-- 状态更新：`UPDATE ... WHERE id = ? AND status = ?` 条件更新（CAS）——防止「两个人同时点验收」把状态改乱
-- SLA 通知：Redisson 锁 + 「已通知」标记（§6.4）
+**幂等：用底座的 `@Idempotent`，不自己写。**
+
+基座 `yudao-spring-boot-starter-protection` 自带 `@Idempotent`（`IdempotentAspect` + `IdempotentRedisDAO`
++ 三种 key resolver：`DefaultIdempotentKeyResolver` / `ExpressionIdempotentKeyResolver` /
+`UserIdempotentKeyResolver`）。创建工单接口只要：
+- 方法上标 `@Idempotent(keyResolver = ExpressionIdempotentKeyResolver.class, keyExpression = "#req.idempotencyKey", ...)`
+- 或者让前端传 `X-Idempotency-Key`，配 `DefaultIdempotentKeyResolver`（按请求参数/头做 key）
+
+**不自己写 Redis SETNX**——那是重复造底座已有的东西。
+
+**并发控制：CAS 条件更新（这个要自己写）**
+
+- 状态更新：`UPDATE itsm_ticket SET status = ? WHERE id = ? AND status = ?` —— 防止「两个人同时点验收」把状态改乱
+- 这是防御并发改乱状态，**不是幂等**，底座没有对应注解
+
+**接口限流也用底座的 `@RateLimiter`**（`yudao-spring-boot-starter-protection`，`RateLimiterAspect` +
+`RateLimiterRedisDAO`，按 IP / 用户 / 服务节点 / 表达式做 key）。创建工单等高价接口标一个即可，不自己写限流。
+
+**SLA 通知的防重**：`@Lock4j` + 「已通知」标记（§6.4）——这是「同一件事只通知一次」，不是请求幂等
 
 ### 6.9 只做管理端（`/admin-api`），不做 `controller/app/`
 
