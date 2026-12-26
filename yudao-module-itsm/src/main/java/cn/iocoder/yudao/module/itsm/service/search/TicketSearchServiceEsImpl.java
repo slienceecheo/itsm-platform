@@ -2,7 +2,6 @@ package cn.iocoder.yudao.module.itsm.service.search;
 
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
-import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketSearchReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.es.TicketEsDO;
@@ -50,8 +49,10 @@ public class TicketSearchServiceEsImpl implements TicketSearchService {
 
     @Override
     public PageResult<TicketDO> search(TicketSearchReqVO req) {
+        // 0. 租户校验：ES 没有基座租户拦截器，必须显式拒绝「无租户 / 忽略租户」的查询（与 db 路径 fail fast 对齐）
+        Long tenantId = TenantSearchGuard.requireTenantId();
         // 1. 构建查询条件（ES 没有基座的租户拦截器，租户条件在 Builder 里手动加）
-        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(req, TenantContextHolder.getTenantId());
+        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(req, tenantId);
         // 2. 分页查询（Easy-ES 页码从 1 开始，与 PageParam 一致）
         Integer pageNo = req.getPageNo() != null && req.getPageNo() >= 1 ? req.getPageNo() : 1;
         Integer pageSize = req.getPageSize() != null && req.getPageSize() > 0

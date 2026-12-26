@@ -87,6 +87,7 @@ public class TicketSearchServiceEsImplTest extends BaseMockitoUnitTest {
     @Test
     @SuppressWarnings("unchecked")
     public void testSearch_pageSizeCappedAt200() {
+        TenantContextHolder.setTenantId(1L);
         when(ticketEsMapper.pageQuery(any(), anyInt(), anyInt())).thenReturn(new EsPageInfo<>(Collections.emptyList()));
         TicketSearchReqVO reqVO = new TicketSearchReqVO();
         reqVO.setPageNo(1);
@@ -99,10 +100,32 @@ public class TicketSearchServiceEsImplTest extends BaseMockitoUnitTest {
 
     @Test
     public void testSearch_nullPageReturnsEmpty() {
+        TenantContextHolder.setTenantId(1L);
         when(ticketEsMapper.pageQuery(any(), anyInt(), anyInt())).thenReturn(null);
         PageResult<TicketDO> result = searchService.search(new TicketSearchReqVO());
         assertEquals(0L, result.getTotal());
         assertTrue(result.getList().isEmpty());
+    }
+
+    // ========== 租户保护（补 Task 7 评审 Important 项：ES 不能在无租户 / 忽略租户时返回全租户） ==========
+
+    @Test
+    public void testSearch_noTenantContext_throwsInsteadOfCrossTenant() {
+        // 场景：TenantContextHolder.tenantId 为空 → 拒绝查询（db 路径由租户拦截器抛 NPE；ES 必须同样 fail fast）
+        TenantContextHolder.clear();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> searchService.search(new TicketSearchReqVO()));
+        verify(ticketEsMapper, never()).pageQuery(any(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void testSearch_tenantIgnore_throws() {
+        // 场景：忽略租户（TenantContextHolder.ignore=true）→ ES 搜索同样拒绝，避免跨租户泄露
+        TenantContextHolder.setTenantId(1L);
+        TenantContextHolder.setIgnore(true);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> searchService.search(new TicketSearchReqVO()));
+        verify(ticketEsMapper, never()).pageQuery(any(), anyInt(), anyInt());
     }
 
     // ========== ping（fail fast 探测） ==========

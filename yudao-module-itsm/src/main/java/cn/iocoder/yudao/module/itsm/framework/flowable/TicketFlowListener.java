@@ -7,7 +7,10 @@ import cn.iocoder.yudao.module.bpm.enums.task.BpmProcessInstanceStatusEnum;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.FlowableUtils;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
+import cn.iocoder.yudao.module.itsm.enums.TicketEventTypeEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.itsm.mq.TicketEvent;
+import cn.iocoder.yudao.module.itsm.mq.TicketEventPublisher;
 import cn.iocoder.yudao.module.itsm.service.ticket.TicketFlowService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -19,6 +22,7 @@ import org.flowable.common.engine.api.delegate.event.FlowableEventType;
 import org.flowable.engine.RuntimeService;
 import org.flowable.engine.runtime.ProcessInstance;
 import org.flowable.task.api.Task;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
@@ -67,6 +71,14 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
     @Resource
     @Lazy
     private RuntimeService runtimeService;
+
+    /**
+     * 工单事件发布器（可选）：投影出状态后发「工单已更新」事件，让搜索索引跟上 Flowable 驱动的那几次
+     * 状态变化（分派 / 待验收 / 驳回回到处理中 / 关闭）。用 ObjectProvider 是因为本监听器会被 Flowable
+     * 引擎构建时收集，不能强依赖 MQ 基础设施；发布失败只记日志（旁路）。
+     */
+    @Resource
+    private ObjectProvider<TicketEventPublisher> ticketEventPublisherProvider;
 
     // ========== Flowable 事件（TASK_CREATED） ==========
 
@@ -138,7 +150,10 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
         if (updateCount == 0) {
             // 状态与目标一致，或不是该投影的前置状态（例如首次分派到处理节点），无需更新
             log.debug("[projectStatus][工单({}) 节点({}) 无需更新]", ticket.getId(), taskDefinitionKey);
+            return;
         }
+        // 投影成功 → 发「工单已更新」事件（搜索索引跟随状态变化；不通知）
+        publishUpdatedQuietly(ticket);
     }
 
     /**
@@ -186,7 +201,31 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
             return;
         }
         // 关闭是条件更新：已关闭时影响 0 行，重复事件天然幂等
-        ticketMapper.close(ticket.getId(), LocalDateTime.now());
+        int updateCount = ticketMapper.close(ticket.getId(), LocalDateTime.now());
+        if (updateCount > 0) {
+            publishUpdatedQuietly(ticket);
+        }
+    }
+
+    /**
+     * 发布「工单已更新」事件（搜索索引同步；失败只记日志）
+     *
+     * 注意：Flowable 事件可能发生在异步线程 / 事务提交前，这里用 {@link TicketEventPublisher#publishAfterCommit}
+     * 延迟到提交后（无事务时立即发送），与 TicketServiceImpl 的事件语义一致。
+     *
+     * @param ticket 工单（提供 id + tenantId）
+     */
+    private void publishUpdatedQuietly(TicketDO ticket) {
+        TicketEventPublisher publisher = ticketEventPublisherProvider != null
+                ? ticketEventPublisherProvider.getIfAvailable() : null;
+        if (publisher == null) {
+            return;
+        }
+        try {
+            publisher.publishAfterCommit(TicketEvent.of(TicketEventTypeEnum.TICKET_UPDATED, ticket, null));
+        } catch (Exception ex) {
+            log.error("[publishUpdatedQuietly][工单({}) 事件发布失败]", ticket.getId(), ex);
+        }
     }
 
     // ========== FlowableEventListener 的其它约定 ==========

@@ -35,6 +35,12 @@ public class TicketSearchIndexServiceTest extends BaseMockitoUnitTest {
     @Mock
     private TicketMapper ticketMapper;
 
+    @org.junit.jupiter.api.AfterEach
+    public void tearDown() {
+        // 同一 JVM 里各测试类共享线程：不清上下文会污染后面的「无租户」用例
+        cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder.clear();
+    }
+
     @Test
     public void testUpsert_convertAndWrite() {
         TicketDO ticket = new TicketDO().setId(10L).setTicketNo("T202612260001")
@@ -73,6 +79,7 @@ public class TicketSearchIndexServiceTest extends BaseMockitoUnitTest {
     @Test
     public void testSyncAll_singleBatch() {
         // mock 数据：一批 2 条（< SYNC_BATCH_SIZE），循环应结束
+        cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder.setTenantId(1L);
         TicketDO ticket1 = new TicketDO().setId(10L).setTicketNo("T1");
         TicketDO ticket2 = new TicketDO().setId(20L).setTicketNo("T2");
         when(ticketMapper.selectListLimitN(any(), anyInt())).thenReturn(List.of(ticket1, ticket2));
@@ -86,9 +93,19 @@ public class TicketSearchIndexServiceTest extends BaseMockitoUnitTest {
 
     @Test
     public void testSyncAll_emptyDb() {
+        cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder.setTenantId(1L);
         when(ticketMapper.selectListLimitN(any(), anyInt())).thenReturn(Collections.emptyList());
         assertEquals(0, indexService.syncAll());
         verify(ticketEsMapper, never()).insert(any());
+    }
+
+    @Test
+    public void testSyncAll_noTenantContext_throwsInsteadOfSyncingAllTenants() {
+        // 补 Task 7 评审 Important 项：没有租户上下文时拒绝全量同步（不能静默同步所有租户）；
+        // 定时任务走 TicketEsSyncJob 上的基座 @TenantJob，由基座按租户逐个设置上下文后调用
+        cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder.clear();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> indexService.syncAll());
+        verify(ticketMapper, never()).selectListLimitN(any(), anyInt());
     }
 
 }

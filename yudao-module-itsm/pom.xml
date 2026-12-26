@@ -50,6 +50,19 @@
             <artifactId>yudao-spring-boot-starter-redis</artifactId>
         </dependency>
 
+        <!-- 消息队列相关：基座 starter-mq（RedisMQTemplate：redis 模式的 Redis Streams 发布/消费） -->
+        <dependency>
+            <groupId>cn.iocoder.boot</groupId>
+            <artifactId>yudao-spring-boot-starter-mq</artifactId>
+        </dependency>
+        <!-- RabbitMQ：rabbitmq 模式（RabbitTemplate + @RabbitListener）。
+             只有 gateway.itsm.mq.mode=rabbitmq 时才装配 ITSM 的 Rabbit 发布/消费 Bean；
+             默认 local 模式下 RabbitAutoConfiguration 的 CachingConnectionFactory 是懒连接，不会连 broker -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-amqp</artifactId>
+        </dependency>
+
         <!-- Web 相关 -->
         <dependency>
             <groupId>cn.iocoder.boot</groupId>

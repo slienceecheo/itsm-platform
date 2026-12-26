@@ -9,8 +9,12 @@ import cn.iocoder.yudao.module.itsm.dal.mysql.SlaRuleMapper;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.SlaNotifyLevelEnum;
 import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
+import cn.iocoder.yudao.module.itsm.enums.TicketEventTypeEnum;
+import cn.iocoder.yudao.module.itsm.mq.TicketEvent;
+import cn.iocoder.yudao.module.itsm.mq.TicketEventPublisher;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -61,6 +65,13 @@ public class SlaServiceImpl implements SlaService {
     private SlaNotifyDispatcher slaNotifyDispatcher;
 
     /**
+     * 工单事件发布器（可选）：SLA 状态变化后发「工单已更新」，让 ES 索引里的 slaStatus 不再是旧值
+     * （db 搜索不需要；没有发布器时跳过，SLA 扫描不受影响）
+     */
+    @Resource
+    private ObjectProvider<TicketEventPublisher> ticketEventPublisherProvider;
+
+    /**
      * 单批扫描条数（避免一次扫全部工单）
      */
     @Value("${yudao.itsm.sla.scan-batch-size:200}")
@@ -98,6 +109,7 @@ public class SlaServiceImpl implements SlaService {
                 }
                 processed++;
                 ticket.setSlaStatus(SlaStatusEnum.OVERDUE.getStatus());
+                publishUpdatedQuietly(ticket);
                 notifyQuietly(ticket, SlaNotifyLevelEnum.OVERDUE);
             }
             if (tickets.size() < scanBatchSize) {
@@ -156,6 +168,7 @@ public class SlaServiceImpl implements SlaService {
                 }
                 processed++;
                 ticket.setSlaStatus(SlaStatusEnum.WARNING.getStatus());
+                publishUpdatedQuietly(ticket);
                 notifyQuietly(ticket, SlaNotifyLevelEnum.WARNING);
             }
             if (tickets.size() < scanBatchSize) {
@@ -180,6 +193,28 @@ public class SlaServiceImpl implements SlaService {
         } catch (Exception ex) {
             log.warn("[notifyQuietly][工单({}) 级别({}) SLA 通知未发送：{}]",
                     ticket.getId(), level.getLevel(), ex.getMessage());
+        }
+    }
+
+    /**
+     * 发布「工单已更新」事件（SLA 状态变化 → 搜索索引里的 slaStatus 跟上；失败只记日志）
+     *
+     * 与通知一样是旁路：没有发布器（单测切片 / 未装 MQ）或发送失败都不影响扫描与状态落库。
+     *
+     * @param ticket 工单（slaStatus 已更新）
+     */
+    private void publishUpdatedQuietly(TicketDO ticket) {
+        if (ticketEventPublisherProvider == null) {
+            return;
+        }
+        TicketEventPublisher publisher = ticketEventPublisherProvider.getIfAvailable();
+        if (publisher == null) {
+            return;
+        }
+        try {
+            publisher.publishAfterCommit(TicketEvent.of(TicketEventTypeEnum.TICKET_UPDATED, ticket, null));
+        } catch (Exception ex) {
+            log.warn("[publishUpdatedQuietly][工单({}) SLA 状态变更事件未发送：{}]", ticket.getId(), ex.getMessage());
         }
     }
 

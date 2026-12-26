@@ -6,6 +6,7 @@ import cn.iocoder.yudao.framework.common.enums.CommonStatusEnum;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
 import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
+import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.framework.tenant.core.util.TenantUtils;
 import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskApproveReqVO;
 import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskRejectReqVO;
@@ -18,13 +19,17 @@ import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketPageReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
+import cn.iocoder.yudao.module.itsm.enums.TicketEventTypeEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.itsm.mq.TicketEvent;
+import cn.iocoder.yudao.module.itsm.mq.TicketEventPublisher;
 import cn.iocoder.yudao.module.itsm.service.sla.SlaService;
 import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
 import cn.iocoder.yudao.module.system.api.user.dto.AdminUserRespDTO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.task.api.Task;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
@@ -93,6 +98,15 @@ public class TicketServiceImpl implements TicketService {
     @Resource
     private SlaService slaService;
 
+    /**
+     * 工单事件发布器（设计文档 §6.6：local / redis / rabbitmq 三选一）
+     *
+     * 用 ObjectProvider 软依赖：本模块的单测切片（@Import(TicketServiceImpl.class)）不装 MQ 基础设施，
+     * 没有发布器时只是不发事件（通知 / 索引是旁路），不影响工单写入。
+     */
+    @Resource
+    private ObjectProvider<TicketEventPublisher> ticketEventPublisherProvider;
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
@@ -114,6 +128,8 @@ public class TicketServiceImpl implements TicketService {
         //    TicketFlowListener 用流程实例的 businessKey（= 工单编号）兜底查工单并投影为「已分配」。
         String processInstanceId = ticketFlowService.startFlow(ticket);
         ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setProcessInstanceId(processInstanceId));
+        // 3. 发布「工单已创建」事件（事务提交后发送：监听器重新读库拿最新数据；索引 upsert / 兜底同步）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_CREATED, ticket, null);
         return ticket.getId();
     }
 
@@ -153,6 +169,8 @@ public class TicketServiceImpl implements TicketService {
         if (updateCount == 0) {
             throw exception(TICKET_STATUS_CHANGED);
         }
+        // 4. 发布「工单已更新」事件（同步搜索索引；无通知）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, id, null);
     }
 
     @Override
@@ -177,6 +195,8 @@ public class TicketServiceImpl implements TicketService {
         if (updateCount == 0) {
             throw exception(TICKET_STATUS_CHANGED);
         }
+        // 4. 发布「工单已更新」事件（接单 1 → 2，同步搜索索引）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, ticketId, null);
     }
 
     @Override
@@ -202,6 +222,8 @@ public class TicketServiceImpl implements TicketService {
                 .setNextAssignees(Map.of(TicketFlowService.TASK_DEFINE_KEY_HANDLE, List.of(assigneeUserId))));
         // 6. 写回工单处理人（Task 4 留下的「assignee_id 没有写入方」在这里补齐），并清空上一次的接单时间
         ticketMapper.assign(ticketId, assigneeUserId);
+        // 7. 发布「工单已分派」事件（通知处理人 itsm_ticket_assigned + 同步搜索索引）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_ASSIGNED, ticket, null);
     }
 
     @Override
@@ -220,6 +242,8 @@ public class TicketServiceImpl implements TicketService {
             // 状态投影是监听器同步完成的，理论上不会走到这里；记录日志便于排查乱序，不影响流程
             log.warn("[completeTicket][工单({}) 状态未投影为待验收，跳过写解决时间]", ticketId);
         }
+        // 5. 发布「工单已更新」事件（3 待验收 + 解决时间，同步搜索索引）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, ticketId, null);
     }
 
     @Override
@@ -236,6 +260,8 @@ public class TicketServiceImpl implements TicketService {
         bpmTaskUpdateService.approveTask(operatorUserId, new BpmTaskApproveReqVO()
                 .setId(acceptTask.getId()).setReason("验收通过")
                 .setVariables(Map.of(TicketFlowService.VARIABLE_OUTCOME, TicketFlowService.OUTCOME_APPROVED)));
+        // 4. 发布「工单已更新」事件（4 已关闭，同步搜索索引）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, ticketId, null);
     }
 
     @Override
@@ -251,6 +277,8 @@ public class TicketServiceImpl implements TicketService {
                 .setId(acceptTask.getId()).setReason(reason));
         // 4. 清空解决时间，SLA 恢复计时（设计文档 §6.4：驳回回到处理中时继续计时）
         ticketMapper.clearResolvedTime(ticketId);
+        // 5. 发布「工单已退回」事件（通知处理人 itsm_ticket_rejected + 同步搜索索引）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_REJECTED, ticket, reason);
     }
 
     @Override
@@ -266,9 +294,46 @@ public class TicketServiceImpl implements TicketService {
                 .setId(handleTask.getId()).setReason(reason));
         // 4. 清空处理人与接单时间：回到「已分配」等重新分派，避免把旧处理人当成当前处理人
         ticketMapper.clearAssignee(ticketId);
+        // 5. 发布「工单已退回」事件（assignee 已清空 → 通知提交人 itsm_ticket_rejected + 同步搜索索引）
+        publishEventAfterCommit(TicketEventTypeEnum.TICKET_REJECTED, ticket, reason);
     }
 
     // ========== 流程任务相关的工具方法 ==========
+
+    /**
+     * 发布工单事件（事务提交后发送，失败只记录日志，不影响业务）
+     *
+     * @param type     事件类型
+     * @param ticket   工单（提供 ticketId + tenantId）
+     * @param reason   退回原因（可空）
+     */
+    private void publishEventAfterCommit(TicketEventTypeEnum type, TicketDO ticket, String reason) {
+        TicketEventPublisher publisher = ticketEventPublisherProvider != null
+                ? ticketEventPublisherProvider.getIfAvailable() : null;
+        if (publisher == null) {
+            return;
+        }
+        try {
+            publisher.publishAfterCommit(TicketEvent.of(type, ticket, reason));
+        } catch (Exception ex) {
+            // 事件是旁路：发布失败只记日志，不能回滚已经完成的工单状态变更
+            log.error("[publishEventAfterCommit][工单({}) 事件({}) 发布失败]", ticket.getId(), type.getType(), ex);
+        }
+    }
+
+    /**
+     * 发布工单事件（只有工单编号时使用：事件消费者按 ticketId 重新读库）
+     *
+     * @param type     事件类型
+     * @param ticketId 工单编号
+     * @param reason   退回原因（可空）
+     */
+    private void publishEventAfterCommit(TicketEventTypeEnum type, Long ticketId, String reason) {
+        TicketDO ticket = new TicketDO();
+        ticket.setId(ticketId);
+        ticket.setTenantId(TenantContextHolder.getTenantId());
+        publishEventAfterCommit(type, ticket, reason);
+    }
 
     /**
      * 覆盖「处理」节点的审批人自选变量
