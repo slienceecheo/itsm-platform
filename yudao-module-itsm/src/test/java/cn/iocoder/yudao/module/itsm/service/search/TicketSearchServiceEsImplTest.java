@@ -1,22 +1,33 @@
 package cn.iocoder.yudao.module.itsm.service.search;
 
+import cn.iocoder.yudao.framework.common.biz.system.permission.PermissionCommonApi;
+import cn.iocoder.yudao.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO;
+import cn.iocoder.yudao.framework.common.enums.UserTypeEnum;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
+import cn.iocoder.yudao.framework.security.core.LoginUser;
 import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.framework.test.core.ut.BaseMockitoUnitTest;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketSearchReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.es.TicketEsDO;
 import cn.iocoder.yudao.module.itsm.dal.es.TicketEsMapper;
+import cn.iocoder.yudao.module.itsm.framework.datapermission.ItsmTicketDataPermissionRule;
 import org.dromara.easyes.core.biz.EsPageInfo;
 import org.dromara.easyes.core.conditions.select.LambdaEsQueryWrapper;
+import org.dromara.easyes.core.kernel.WrapperProcessor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -24,6 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -129,6 +141,40 @@ public class TicketSearchServiceEsImplTest extends BaseMockitoUnitTest {
     }
 
     // ========== ping（fail fast 探测） ==========
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testSearch_dataScope_self_passedIntoEsDsl() {
+        // 场景：登录用户只有「我的」权限 → 搜索 DSL 必须带 (reporterId = me OR assigneeId = me)，不能绕过数据权限
+        TenantContextHolder.setTenantId(1L);
+        LoginUser loginUser = new LoginUser();
+        loginUser.setId(77L);
+        loginUser.setUserType(UserTypeEnum.ADMIN.getValue());
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(loginUser, null, Collections.emptyList()));
+        try {
+            PermissionCommonApi permissionApi = mock(PermissionCommonApi.class);
+            when(permissionApi.getDeptDataPermission(77L))
+                    .thenReturn(new DeptDataPermissionRespDTO().setSelf(true));
+            ItsmTicketDataPermissionRule rule = new ItsmTicketDataPermissionRule(permissionApi);
+            ReflectionTestUtils.setField(searchService, "dataPermissionRuleProvider",
+                    new StaticListableBeanFactory(Map.of("rule", rule))
+                            .getBeanProvider(ItsmTicketDataPermissionRule.class));
+            when(ticketEsMapper.pageQuery(any(), anyInt(), anyInt()))
+                    .thenReturn(new EsPageInfo<>(Collections.emptyList()));
+
+            searchService.search(new TicketSearchReqVO());
+
+            ArgumentCaptor<LambdaEsQueryWrapper<TicketEsDO>> captor = ArgumentCaptor.forClass(LambdaEsQueryWrapper.class);
+            verify(ticketEsMapper).pageQuery(captor.capture(), anyInt(), anyInt());
+            String dsl = WrapperProcessor.buildSearchBuilder(captor.getValue(), TicketEsDO.class)
+                    .build().query().toString();
+            assertTrue(dsl.contains("reporterId") && dsl.contains("assigneeId")
+                    && dsl.contains("77"), "DSL 应包含「我的」可见范围条件，实际：" + dsl);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
 
     @Test
     public void testPing_esReachable() {

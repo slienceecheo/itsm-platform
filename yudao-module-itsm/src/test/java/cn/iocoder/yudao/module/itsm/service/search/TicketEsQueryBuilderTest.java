@@ -1,11 +1,14 @@
 package cn.iocoder.yudao.module.itsm.service.search;
 
+import co.elastic.clients.elasticsearch._types.FieldValue;
 import co.elastic.clients.elasticsearch._types.query_dsl.BoolQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.MultiMatchQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.Query;
 import co.elastic.clients.elasticsearch._types.query_dsl.RangeQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.TermQuery;
+import co.elastic.clients.elasticsearch._types.query_dsl.TermsQuery;
 import co.elastic.clients.elasticsearch.core.SearchRequest;
+import cn.iocoder.yudao.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketSearchReqVO;
 import cn.iocoder.yudao.module.itsm.dal.es.TicketEsDO;
 import org.dromara.easyes.common.property.GlobalConfig;
@@ -17,6 +20,8 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -118,7 +123,128 @@ public class TicketEsQueryBuilderTest {
         assertFalse(leaves.stream().anyMatch(Query::isMultiMatch), "空白关键词不应拼出 match 条件");
     }
 
+    // ========== 数据权限（设计文档 §6.7：三级可见范围，与 SQL 侧同一口径） ==========
+
+    @Test
+    public void testBuild_dataScope_self() {
+        // 「我的」：reporterId = me OR assigneeId = me（整体是一个嵌套 OR，不影响其它过滤）
+        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, new DeptDataPermissionRespDTO().setSelf(true), 77L);
+        Query query = WrapperProcessor.buildSearchBuilder(wrapper, TicketEsDO.class).build().query();
+        // 外层必须：租户 term + 一个 OR 的 bool（should 里恰好两个 term）
+        List<Query> must = query.bool().must();
+        assertTrue(terms(must).stream().anyMatch(t -> "tenantId".equals(t.field())
+                && t.value().longValue() == 1L));
+        BoolQuery scopeBool = singleScopeBool(query.bool());
+        assertNotNull(scopeBool, "应有一个独立的 OR 组作为数据权限条件");
+        assertEquals(2, scopeBool.should().size());
+        List<TermQuery> scopeTerms = scopeBool.should().stream().filter(Query::isTerm).map(Query::term).toList();
+        assertTrue(scopeTerms.stream().anyMatch(t -> "reporterId".equals(t.field())
+                && t.value().longValue() == 77L));
+        assertTrue(scopeTerms.stream().anyMatch(t -> "assigneeId".equals(t.field())
+                && t.value().longValue() == 77L));
+    }
+
+    @Test
+    public void testBuild_dataScope_dept() {
+        // 「我部门」：reporterDeptId IN (deptIds)
+        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, new DeptDataPermissionRespDTO().setDeptIds(Set.of(10L, 20L)), 77L);
+        Query query = WrapperProcessor.buildSearchBuilder(wrapper, TicketEsDO.class).build().query();
+        List<TermsQuery> termsQueries = termsQueries(query.bool());
+        TermsQuery deptTerms = termsQueries.stream().filter(t -> "reporterDeptId".equals(t.field()))
+                .findFirst().orElse(null);
+        assertNotNull(deptTerms, "应包含 reporterDeptId 的 terms 过滤");
+        Set<Long> values = deptTerms.terms().value().stream().map(FieldValue::longValue)
+                .collect(Collectors.toSet());
+        assertEquals(Set.of(10L, 20L), values);
+        // 不应出现「我的」相关条件
+        assertFalse(leaves(query.bool()).stream().anyMatch(q -> q.isTerm()
+                && ("reporterId".equals(q.term().field()) || "assigneeId".equals(q.term().field()))));
+    }
+
+    @Test
+    public void testBuild_dataScope_deptAndSelf_threeWayOr() {
+        // 部门 + 我的：同一个 OR 组里三个条件
+        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, new DeptDataPermissionRespDTO().setDeptIds(Set.of(10L)).setSelf(true), 77L);
+        Query query = WrapperProcessor.buildSearchBuilder(wrapper, TicketEsDO.class).build().query();
+        BoolQuery scopeBool = singleScopeBool(query.bool());
+        assertNotNull(scopeBool);
+        assertEquals(3, scopeBool.should().size());
+        assertTrue(scopeBool.should().stream().anyMatch(q -> q.isTerms()
+                && "reporterDeptId".equals(q.terms().field())));
+        assertTrue(scopeBool.should().stream().anyMatch(q -> q.isTerm()
+                && "reporterId".equals(q.term().field()) && q.term().value().longValue() == 77L));
+        assertTrue(scopeBool.should().stream().anyMatch(q -> q.isTerm()
+                && "assigneeId".equals(q.term().field()) && q.term().value().longValue() == 77L));
+    }
+
+    @Test
+    public void testBuild_dataScope_all_noExtraCondition() {
+        // 「全部」：不额外加数据权限条件（与 scope=null 的查询完全一致）
+        SearchRequest all = WrapperProcessor.buildSearchBuilder(TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, new DeptDataPermissionRespDTO().setAll(true), 77L), TicketEsDO.class).build();
+        SearchRequest none = WrapperProcessor.buildSearchBuilder(TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, null, null), TicketEsDO.class).build();
+        assertEquals(String.valueOf(none.query()), String.valueOf(all.query()));
+    }
+
+    @Test
+    public void testBuild_dataScope_noPermission_matchNothingSentinel() {
+        // 既不能看部门也不能看自己：恒假哨兵 id = -1（对应 SQL 的 null = null）
+        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, new DeptDataPermissionRespDTO(), 77L);
+        Query query = WrapperProcessor.buildSearchBuilder(wrapper, TicketEsDO.class).build().query();
+        List<TermQuery> termQueries = terms(query.bool());
+        assertTrue(termQueries.stream().anyMatch(q -> "id".equals(q.field())
+                && q.value().longValue() == -1L), "无权限时应加 id = -1 的恒假条件");
+        assertFalse(termQueries.stream().anyMatch(q -> "reporterId".equals(q.field())
+                || "assigneeId".equals(q.field())
+                || "reporterDeptId".equals(q.field())));
+    }
+
+    @Test
+    public void testBuild_dataScope_selfWithoutUserId_degradesToNoPermission() {
+        // 边界：scope.self=true 但 userId 为 null（不应出现，防御处理）→ 不能拼出 reporterId = null 之类的条件
+        LambdaEsQueryWrapper<TicketEsDO> wrapper = TicketEsQueryBuilder.build(new TicketSearchReqVO(),
+                1L, new DeptDataPermissionRespDTO().setSelf(true), null);
+        Query query = WrapperProcessor.buildSearchBuilder(wrapper, TicketEsDO.class).build().query();
+        assertTrue(terms(query.bool()).stream().anyMatch(q -> "id".equals(q.field())
+                && q.value().longValue() == -1L));
+    }
+
     // ========== 工具方法 ==========
+
+    /**
+     * 找出外层 must 里唯一那个「数据权限 OR 组」：一个 bool 且没有 must / filter、only should 非空
+     */
+    private static BoolQuery singleScopeBool(BoolQuery outer) {
+        List<BoolQuery> candidates = new java.util.ArrayList<>();
+        for (Query q : outer.must()) {
+            if (q.isBool() && q.bool().should() != null && !q.bool().should().isEmpty()
+                    && (q.bool().must() == null || q.bool().must().isEmpty())) {
+                candidates.add(q.bool());
+            }
+        }
+        return candidates.size() == 1 ? candidates.get(0) : null;
+    }
+
+    private static List<Query> leaves(BoolQuery bool) {
+        return collectLeaves(bool);
+    }
+
+    private static List<TermQuery> terms(List<Query> queries) {
+        return queries.stream().filter(Query::isTerm).map(Query::term).toList();
+    }
+
+    private static List<TermQuery> terms(BoolQuery bool) {
+        return terms(collectLeaves(bool));
+    }
+
+    private static List<TermsQuery> termsQueries(BoolQuery bool) {
+        return collectLeaves(bool).stream().filter(Query::isTerms).map(Query::terms).toList();
+    }
 
     /**
      * 递归收集 bool 里的所有叶子查询（must / filter / should）

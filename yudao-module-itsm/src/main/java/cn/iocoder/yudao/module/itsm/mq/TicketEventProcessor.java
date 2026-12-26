@@ -1,5 +1,6 @@
 package cn.iocoder.yudao.module.itsm.mq;
 
+import cn.iocoder.yudao.framework.datapermission.core.util.DataPermissionUtils;
 import cn.iocoder.yudao.framework.tenant.core.util.TenantUtils;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
@@ -55,6 +56,12 @@ public class TicketEventProcessor {
      * @param event 事件
      */
     public void process(TicketEvent event) {
+        // 事件消费是系统上下文（本地事件同步消费时线程上可能还挂着发布者的登录用户）：
+        // 忽略数据权限，按 ticketId 读库拿全量数据（与 SLA 扫描 / Flowable 监听器口径一致）
+        DataPermissionUtils.executeIgnore(() -> doProcessInEventTenant(event));
+    }
+
+    private void doProcessInEventTenant(TicketEvent event) {
         if (event == null || event.getType() == null || event.getTicketId() == null) {
             log.warn("[process][收到不完整的工单事件({})，跳过]", event);
             return;

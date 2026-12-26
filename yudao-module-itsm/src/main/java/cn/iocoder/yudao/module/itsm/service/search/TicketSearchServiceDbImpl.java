@@ -2,6 +2,7 @@ package cn.iocoder.yudao.module.itsm.service.search;
 
 import cn.hutool.core.util.StrUtil;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
+import cn.iocoder.yudao.framework.datapermission.core.annotation.DataPermission;
 import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketSearchReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
@@ -31,6 +32,7 @@ public class TicketSearchServiceDbImpl implements TicketSearchService {
     private TicketMapper ticketMapper;
 
     @Override
+    @DataPermission
     public PageResult<TicketDO> search(TicketSearchReqVO req) {
         return ticketMapper.selectPage(req, new LambdaQueryWrapperX<TicketDO>()
                 .eqIfPresent(TicketDO::getStatus, req.getStatus())

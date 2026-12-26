@@ -1,6 +1,7 @@
 package cn.iocoder.yudao.module.itsm.framework.flowable;
 
 import cn.iocoder.yudao.framework.common.util.number.NumberUtils;
+import cn.iocoder.yudao.framework.datapermission.core.util.DataPermissionUtils;
 import cn.iocoder.yudao.module.bpm.api.event.BpmProcessInstanceStatusEvent;
 import cn.iocoder.yudao.module.bpm.api.event.BpmProcessInstanceStatusEventListener;
 import cn.iocoder.yudao.module.bpm.enums.task.BpmProcessInstanceStatusEnum;
@@ -104,9 +105,12 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
         if (!isProjectionNode(task.getTaskDefinitionKey())) {
             return;
         }
-        // 在流程实例所属租户下投影（事件可能在异步线程触发，租户上下文不可依赖）
-        FlowableUtils.execute(task.getTenantId(),
-                () -> projectStatus(task.getProcessInstanceId(), task.getTaskDefinitionKey()));
+        // 在流程实例所属租户下投影（事件可能在异步线程触发，租户上下文不可依赖）；
+        // 同时忽略数据权限：状态投影是系统事件，不能因为「当前登录用户」的可见范围而漏改工单
+        // （用基座 DataPermissionUtils 显式压栈，不依赖 AOP：本类的 onEvent(BpmProcessInstanceStatusEvent)
+        //  被父类 final onApplicationEvent 自调用，注解式拦截对它无效）
+        DataPermissionUtils.executeIgnore(() -> FlowableUtils.execute(task.getTenantId(),
+                () -> projectStatus(task.getProcessInstanceId(), task.getTaskDefinitionKey())));
     }
 
     /**
@@ -201,6 +205,16 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
 
     @Override
     protected void onEvent(BpmProcessInstanceStatusEvent event) {
+        // 忽略数据权限：流程结束是系统事件（且本方法由父类 final onApplicationEvent 自调用，注解式 AOP 无法拦截）
+        DataPermissionUtils.executeIgnore(() -> doOnProcessInstanceStatusEvent(event));
+    }
+
+    /**
+     * 处理流程实例结果事件（验收通过 → 已关闭）
+     *
+     * @param event 流程实例状态事件
+     */
+    private void doOnProcessInstanceStatusEvent(BpmProcessInstanceStatusEvent event) {
         // 只有「审批通过」（流程正常走到结束）才关闭工单；
         // 驳回 / 取消不在这里处理（驳回由 BPMN 退回到处理节点，流程仍在运行）
         if (!BpmProcessInstanceStatusEnum.APPROVE.getStatus().equals(event.getStatus())) {

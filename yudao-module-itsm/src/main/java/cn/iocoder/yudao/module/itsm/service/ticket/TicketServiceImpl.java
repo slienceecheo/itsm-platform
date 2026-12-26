@@ -5,6 +5,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.iocoder.yudao.framework.common.enums.CommonStatusEnum;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
+import cn.iocoder.yudao.framework.datapermission.core.annotation.DataPermission;
 import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
 import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.framework.tenant.core.util.TenantUtils;
@@ -21,6 +22,7 @@ import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketEventTypeEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.itsm.framework.datapermission.ItsmTicketDataPermissionRule;
 import cn.iocoder.yudao.module.itsm.mq.TicketEvent;
 import cn.iocoder.yudao.module.itsm.mq.TicketEventPublisher;
 import cn.iocoder.yudao.module.itsm.service.sla.SlaService;
@@ -128,8 +130,18 @@ public class TicketServiceImpl implements TicketService {
     @Resource
     private ObjectProvider<TicketEventPublisher> ticketEventPublisherProvider;
 
+    /**
+     * 工单数据权限规则（设计文档 §6.7）
+     *
+     * 用 ObjectProvider 软依赖：本模块的单测切片（@Import(TicketServiceImpl.class)）不装数据权限规则，
+     * 没有规则时 getTicket 不做「非 SQL 路径」的可见性校验（SQL 路径仍由基座拦截器过滤）。
+     */
+    @Resource
+    private ObjectProvider<ItsmTicketDataPermissionRule> dataPermissionRuleProvider;
+
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false) // 建单是写入流程：生成工单号需跨可见范围取最大号；启动流程触发的状态投影也不应按操作人数据范围过滤
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
         // 1. 插入工单
         TicketDO ticket = BeanUtils.toBean(createReqVO, TicketDO.class);
@@ -157,6 +169,7 @@ public class TicketServiceImpl implements TicketService {
     }
 
     @Override
+    @DataPermission // 工单列表按「三级可见范围」过滤（设计文档 §6.7）；延迟关联 / 普通分页都经过 MyBatis 拦截器
     public PageResult<TicketDO> getTicketPage(TicketPageReqVO pageReqVO) {
         // 深分页（设计文档 §6.8.2）：offset 超过阈值走延迟关联 SQL（JOIN (SELECT id ... LIMIT ?, ?)）。
         // 延迟关联只支持 status / priority 两个过滤条件（走 idx_status_priority），
@@ -207,12 +220,42 @@ public class TicketServiceImpl implements TicketService {
     }
 
     @Override
+    @DataPermission(enable = false)
     public TicketDO getTicket(Long id) {
+        TicketDO ticket = loadTicket(id);
+        // 数据权限（设计文档 §6.7）：详情走缓存 / 不带数据权限的 SQL（见 TicketCacheService），
+        // 这里在 Java 侧按与 SQL 条件同一口径做可见性校验——不可见按「不存在」返回 null（不泄露工单是否存在）
+        if (ticket == null) {
+            return null;
+        }
+        ItsmTicketDataPermissionRule rule = getDataPermissionRule();
+        if (rule != null && !rule.isVisible(ticket)) {
+            return null;
+        }
+        return ticket;
+    }
+
+    /**
+     * 加载工单（缓存优先，回源 DB）——不包含数据权限校验
+     *
+     * @param id 工单编号
+     * @return 工单；不存在返回 null
+     */
+    private TicketDO loadTicket(Long id) {
         TicketCacheService cacheService = getTicketCacheService();
         if (cacheService == null) {
             return ticketMapper.selectById(id);
         }
         return cacheService.get(id);
+    }
+
+    /**
+     * 取数据权限规则（软依赖）
+     *
+     * @return 规则；未装配返回 null
+     */
+    private ItsmTicketDataPermissionRule getDataPermissionRule() {
+        return dataPermissionRuleProvider != null ? dataPermissionRuleProvider.getIfAvailable() : null;
     }
 
     /**
@@ -246,6 +289,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void updateTicketStatus(Long id, TicketStatusEnum from, TicketStatusEnum to) {
         // 1. 校验参数
         if (from == to) {
@@ -269,6 +313,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void acceptTicket(Long ticketId, Long userId) {
         // 1. 校验工单存在（CAS 影响 0 行时，需要区分「不存在」和「状态不是已分配」）
         TicketDO ticket = ticketMapper.selectById(ticketId);
@@ -297,6 +342,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void assignTicket(Long ticketId, Long assigneeUserId, Long operatorUserId) {
         // 1. 校验工单与流程实例
         TicketDO ticket = validateTicketWithFlow(ticketId);
@@ -326,6 +372,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void completeTicket(Long ticketId, Long operatorUserId) {
         // 1. 校验工单与流程实例
         TicketDO ticket = validateTicketWithFlow(ticketId);
@@ -348,6 +395,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void approveAcceptance(Long ticketId, Long operatorUserId) {
         // 1. 校验工单与流程实例
         TicketDO ticket = validateTicketWithFlow(ticketId);
@@ -369,6 +417,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void rejectAcceptance(Long ticketId, Long operatorUserId, String reason) {
         // 1. 校验工单与流程实例
         TicketDO ticket = validateTicketWithFlow(ticketId);
@@ -388,6 +437,7 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @DataPermission(enable = false)
     public void rejectAssignment(Long ticketId, Long operatorUserId, String reason) {
         // 1. 校验工单与流程实例
         TicketDO ticket = validateTicketWithFlow(ticketId);

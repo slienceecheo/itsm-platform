@@ -1,6 +1,7 @@
 package cn.iocoder.yudao.module.itsm.service.search;
 
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
+import cn.iocoder.yudao.framework.datapermission.core.annotation.DataPermission;
 import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.es.TicketEsDO;
@@ -87,6 +88,7 @@ public class TicketSearchIndexService {
      * @return 同步条数
      * @throws IllegalStateException 当前没有租户编号时
      */
+    @DataPermission(enable = false) // 全量同步是系统任务：按租户同步全部工单到索引，不能按当前用户数据范围过滤
     public int syncAll() {
         Long tenantId = cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder.getTenantId();
         if (tenantId == null) {

@@ -2,6 +2,7 @@ package cn.iocoder.yudao.module.itsm.service.report;
 
 import cn.hutool.core.collection.CollUtil;
 import cn.iocoder.yudao.framework.common.util.collection.CollectionUtils;
+import cn.iocoder.yudao.framework.datapermission.core.annotation.DataPermission;
 import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketAssigneeRankRespVO;
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketCountRespVO;
@@ -44,6 +45,7 @@ import static cn.iocoder.yudao.framework.common.util.collection.CollectionUtils.
  * </ul>
  */
 @Service
+@DataPermission(enable = false) // 报表是租户级全量统计（权限 itsm:report:query 单独控制），不按工单三级可见范围过滤
 public class TicketReportServiceImpl implements TicketReportService {
 
     /**

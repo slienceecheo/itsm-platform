@@ -1,6 +1,7 @@
 package cn.iocoder.yudao.module.itsm.service.ticket.cache;
 
 import cn.iocoder.yudao.framework.common.util.json.JsonUtils;
+import cn.iocoder.yudao.framework.datapermission.core.annotation.DataPermission;
 import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
@@ -50,6 +51,11 @@ import java.util.Objects;
  *
  * <p>降级：缓存读 / 写 / 删 / 加锁回源（含 Redis 连接失败、锁超时等任何异常）都不得阻断业务——
  * 详情读请求在缓存或锁基础设施故障时一律退回 DB 查询（{@link #loadThroughLock(Long)} 内仍有二次检查与空值标记逻辑）。
+ *
+ * <p><b>数据权限（设计文档 §6.7）</b>：缓存 key 不含数据范围（按 id 共享），所以缓存里永远是**完整工单**；
+ * 本类所有 DB 访问（{@link #get(Long)} / {@link #loadThroughLock(Long)} 的回源）都标了
+ * {@code @DataPermission(enable = false)}，避免「A 用户因数据权限查不到 → 把 null 当空值标记写入共享 key →
+ * 污染 B 用户的缓存」。数据权限的可见性校验统一由 {@code TicketServiceImpl#getTicket} 在拿到工单后做。
  */
 @Service
 @Slf4j
@@ -123,6 +129,7 @@ public class TicketCacheService {
      * @param id 工单编号
      * @return 工单；不存在返回 null（同时写入 30s 空值标记）
      */
+    @DataPermission(enable = false) // 缓存回源不按数据范围过滤：缓存里必须是完整工单（可见性由 getTicket 的 Java 侧校验负责）
     public TicketDO get(Long id) {
         if (id == null) {
             return null;
@@ -239,6 +246,7 @@ public class TicketCacheService {
      * @param id 工单编号
      * @return 工单；不存在返回 null
      */
+    @DataPermission(enable = false) // 缓存回源不按数据范围过滤：缓存里必须是完整工单（可见性由 getTicket 的 Java 侧校验负责）
     TicketDO loadThroughLock(Long id) {
         Long tenantId = TenantContextHolder.getTenantId();
         TicketCacheStore store = getCacheStore();

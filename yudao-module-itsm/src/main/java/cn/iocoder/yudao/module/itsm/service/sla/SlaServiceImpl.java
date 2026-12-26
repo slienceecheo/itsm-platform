@@ -2,6 +2,7 @@ package cn.iocoder.yudao.module.itsm.service.sla;
 
 import cn.hutool.core.collection.CollUtil;
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
+import cn.iocoder.yudao.framework.datapermission.core.annotation.DataPermission;
 import cn.iocoder.yudao.module.itsm.controller.admin.sla.vo.SlaRuleSaveReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.SlaRuleDO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
@@ -90,6 +91,7 @@ public class SlaServiceImpl implements SlaService {
     // ========== SLA 扫描 ==========
 
     @Override
+    @DataPermission(enable = false) // SLA 扫描是系统任务：即使当前线程有登录用户（如测试 / 手动触发），也必须扫全部工单
     public int scanOnce(LocalDateTime now) {
         LocalDateTime scanTime = now != null ? now : LocalDateTime.now();
         int processed = scanOverdue(scanTime);
