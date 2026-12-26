@@ -1,0 +1,105 @@
+package cn.iocoder.yudao.module.itsm.service.sla;
+
+import cn.iocoder.yudao.framework.test.core.ut.BaseMockitoUnitTest;
+import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
+import cn.iocoder.yudao.module.itsm.enums.SlaNotifyLevelEnum;
+import com.baomidou.lock.annotation.Lock4j;
+import org.junit.jupiter.api.Test;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+
+import java.lang.reflect.Method;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * {@link SlaNotifyDispatcher} 的单元测试类
+ *
+ * 覆盖设计文档 §6.4 的「防重通知」：@Lock4j 注解 + Redis 已通知标记 + 异常降级。
+ */
+public class SlaNotifyDispatcherTest extends BaseMockitoUnitTest {
+
+    @InjectMocks
+    private SlaNotifyDispatcher dispatcher;
+
+    @Mock
+    private SlaNotifiedMarker slaNotifiedMarker;
+    @Mock
+    private SlaNotifier slaNotifier;
+
+    @Test
+    public void testDispatch_lock4jAnnotation() throws NoSuchMethodException {
+        // 断言：通知方法上有基座 @Lock4j（keys 按工单编号加锁），不是自研锁
+        Method method = SlaNotifyDispatcher.class.getMethod("dispatch", TicketDO.class, SlaNotifyLevelEnum.class);
+        Lock4j lock4j = method.getAnnotation(Lock4j.class);
+        assertNotNull(lock4j);
+        assertEquals("#ticket.id", lock4j.keys()[0]);
+        assertEquals(SlaNotifyDispatcher.NOTIFY_LOCK_EXPIRE_MILLIS, lock4j.expire());
+    }
+
+    @Test
+    public void testDispatch_firstTime_notified() {
+        // mock 数据：已通知标记写入成功
+        TicketDO ticket = buildTicket(10L);
+        when(slaNotifiedMarker.markIfAbsent(10L, SlaNotifyLevelEnum.OVERDUE)).thenReturn(true);
+
+        // 调用
+        dispatcher.dispatch(ticket, SlaNotifyLevelEnum.OVERDUE);
+
+        // 断言
+        verify(slaNotifier).notify(ticket, SlaNotifyLevelEnum.OVERDUE);
+    }
+
+    @Test
+    public void testDispatch_alreadyNotified_skipped() {
+        // mock 数据：标记已存在（之前通知过）
+        TicketDO ticket = buildTicket(10L);
+        when(slaNotifiedMarker.markIfAbsent(10L, SlaNotifyLevelEnum.OVERDUE)).thenReturn(false);
+
+        // 调用
+        dispatcher.dispatch(ticket, SlaNotifyLevelEnum.OVERDUE);
+
+        // 断言：不重复通知
+        verify(slaNotifier, never()).notify(any(), any());
+    }
+
+    @Test
+    public void testDispatch_markerFailure_degradedToNotify() {
+        // 场景：Redis 不可用（标记写入抛异常）→ 降级为「数据库 CAS 防重」继续通知，不丢通知
+        TicketDO ticket = buildTicket(10L);
+        when(slaNotifiedMarker.markIfAbsent(10L, SlaNotifyLevelEnum.WARNING))
+                .thenThrow(new RuntimeException("redis down"));
+
+        // 调用
+        dispatcher.dispatch(ticket, SlaNotifyLevelEnum.WARNING);
+
+        // 断言：仍发送通知
+        verify(slaNotifier).notify(ticket, SlaNotifyLevelEnum.WARNING);
+    }
+
+    @Test
+    public void testDispatch_notifierThrows_swallowed() {
+        // 场景：站内信发送失败 → 异常被吞掉只记日志，不影响扫描循环
+        TicketDO ticket = buildTicket(10L);
+        when(slaNotifiedMarker.markIfAbsent(10L, SlaNotifyLevelEnum.OVERDUE)).thenReturn(true);
+        doThrow(new RuntimeException("notify template not exists"))
+                .when(slaNotifier).notify(ticket, SlaNotifyLevelEnum.OVERDUE);
+
+        // 调用（不抛异常）
+        dispatcher.dispatch(ticket, SlaNotifyLevelEnum.OVERDUE);
+
+        // 断言
+        verify(slaNotifier).notify(ticket, SlaNotifyLevelEnum.OVERDUE);
+    }
+
+    private static TicketDO buildTicket(Long id) {
+        return new TicketDO().setId(id).setTicketNo("T202612260001").setTitle("登录失败").setPriority(4);
+    }
+
+}

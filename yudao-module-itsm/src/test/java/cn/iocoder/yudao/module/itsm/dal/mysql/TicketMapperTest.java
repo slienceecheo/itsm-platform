@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@link TicketMapper} 的单元测试类
@@ -199,6 +200,140 @@ public class TicketMapperTest extends BaseDbUnitTest {
         ticketMapper.insert(buildTicket("T202612260002"));
         // 调用，并断言：uk_ticket_no 唯一索引生效
         assertThrows(DuplicateKeyException.class, () -> ticketMapper.insert(buildTicket("T202612260002")));
+    }
+
+    // ========== SLA 扫描相关（Task 6） ==========
+
+    @Test
+    public void testMarkSlaWarning_cas() {
+        // mock 数据：正常 + 即将到期
+        TicketDO ticket = buildTicket("T202612260070");
+        ticket.setSlaDueTime(LocalDateTime.of(2026, 12, 26, 12, 10));
+        ticket.setSlaStatus(0);
+        ticketMapper.insert(ticket);
+        // 调用：0 → 1 成功
+        assertEquals(1, ticketMapper.markSlaWarning(ticket.getId()));
+        assertEquals(1, ticketMapper.selectById(ticket.getId()).getSlaStatus());
+        // 调用：已经是 1，CAS 失败（不重复更新）
+        assertEquals(0, ticketMapper.markSlaWarning(ticket.getId()));
+    }
+
+    @Test
+    public void testMarkSlaWarning_excludesPendingAcceptAndClosed() {
+        // 场景：待验收 / 已关闭 / 已解决 / 已超时 的工单都不能被标记为「即将超时」
+        for (TicketStatusEnum status : new TicketStatusEnum[]{TicketStatusEnum.PENDING_ACCEPT, TicketStatusEnum.CLOSED}) {
+            TicketDO ticket = buildTicket("T20261226007" + status.getStatus());
+            ticket.setStatus(status.getStatus());
+            ticket.setSlaStatus(0);
+            ticketMapper.insert(ticket);
+            assertEquals(0, ticketMapper.markSlaWarning(ticket.getId()));
+            assertEquals(0, ticketMapper.selectById(ticket.getId()).getSlaStatus());
+        }
+        TicketDO resolved = buildTicket("T202612260078");
+        resolved.setSlaStatus(0);
+        ticketMapper.insert(resolved);
+        ticketMapper.updateById(new TicketDO().setId(resolved.getId()).setResolvedTime(LocalDateTime.now()));
+        assertEquals(0, ticketMapper.markSlaWarning(resolved.getId()));
+        // 已超时（2）不能再降级为「即将超时」（1）
+        TicketDO overdue = buildTicket("T202612260075");
+        overdue.setSlaStatus(2);
+        ticketMapper.insert(overdue);
+        assertEquals(0, ticketMapper.markSlaWarning(overdue.getId()));
+        assertEquals(2, ticketMapper.selectById(overdue.getId()).getSlaStatus());
+    }
+
+    @Test
+    public void testMarkSlaOverdue_cas() {
+        // 场景：正常（0）和即将超时（1）都可以升级为已超时（2）
+        TicketDO normal = buildTicket("T202612260076");
+        normal.setSlaStatus(0);
+        ticketMapper.insert(normal);
+        assertEquals(1, ticketMapper.markSlaOverdue(normal.getId()));
+        assertEquals(2, ticketMapper.selectById(normal.getId()).getSlaStatus());
+        TicketDO warning = buildTicket("T202612260077");
+        warning.setSlaStatus(1);
+        ticketMapper.insert(warning);
+        assertEquals(1, ticketMapper.markSlaOverdue(warning.getId()));
+        assertEquals(2, ticketMapper.selectById(warning.getId()).getSlaStatus());
+        // 已经是已超时（2）→ CAS 失败
+        assertEquals(0, ticketMapper.markSlaOverdue(warning.getId()));
+        // 待验收 / 已关闭 → 不标记
+        TicketDO pendingAccept = buildTicket("T202612260078");
+        pendingAccept.setStatus(TicketStatusEnum.PENDING_ACCEPT.getStatus());
+        pendingAccept.setSlaStatus(0);
+        ticketMapper.insert(pendingAccept);
+        assertEquals(0, ticketMapper.markSlaOverdue(pendingAccept.getId()));
+        TicketDO closed = buildTicket("T202612260079");
+        closed.setStatus(TicketStatusEnum.CLOSED.getStatus());
+        closed.setSlaStatus(0);
+        ticketMapper.insert(closed);
+        assertEquals(0, ticketMapper.markSlaOverdue(closed.getId()));
+    }
+
+    @Test
+    public void testSelectOverdueSlaList() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 26, 12, 0);
+        // 命中：处理中 + 已过期 + sla_status=0
+        TicketDO hit1 = insertSlaTicket("T202612260080", TicketStatusEnum.NEW, now.minusMinutes(1), 0, null);
+        TicketDO hit2 = insertSlaTicket("T202612260081", TicketStatusEnum.PROCESSING, now.minusHours(1), 1, null);
+        // 不命中：未到期 / 已超时(2) / 待验收 / 已关闭 / 已解决 / 没有 sla_due_time
+        insertSlaTicket("T202612260082", TicketStatusEnum.PROCESSING, now.plusMinutes(1), 0, null);
+        insertSlaTicket("T202612260083", TicketStatusEnum.PROCESSING, now.minusMinutes(1), 2, null);
+        insertSlaTicket("T202612260084", TicketStatusEnum.PENDING_ACCEPT, now.minusMinutes(1), 0, null);
+        insertSlaTicket("T202612260085", TicketStatusEnum.CLOSED, now.minusMinutes(1), 0, null);
+        insertSlaTicket("T202612260086", TicketStatusEnum.PROCESSING, now.minusMinutes(1), 0, now.minusSeconds(1));
+        insertSlaTicket("T202612260087", TicketStatusEnum.PROCESSING, null, 0, null);
+
+        // 调用：游标 0 查全部
+        var list = ticketMapper.selectOverdueSlaList(0L, now, 10);
+        // 断言：只命中 2 条，按 id 升序
+        assertEquals(2, list.size());
+        assertEquals(hit1.getId(), list.get(0).getId());
+        assertEquals(hit2.getId(), list.get(1).getId());
+        // 调用：游标翻页（limit=1，游标=hit1.id 取下一批）
+        var next = ticketMapper.selectOverdueSlaList(hit1.getId(), now, 1);
+        assertEquals(1, next.size());
+        assertEquals(hit2.getId(), next.get(0).getId());
+        // 调用：游标超过最后一条 → 空
+        assertTrue(ticketMapper.selectOverdueSlaList(hit2.getId(), now, 10).isEmpty());
+    }
+
+    @Test
+    public void testSelectWarningSlaList() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 26, 12, 0);
+        LocalDateTime warnUntil = now.plusMinutes(30);
+        // 命中：sla_due_time ∈ [now, warnUntil]，sla_status=0，非待验收/关闭，未解决
+        TicketDO hit1 = insertSlaTicket("T202612260090", TicketStatusEnum.PROCESSING, now, 0, null);
+        TicketDO hit2 = insertSlaTicket("T202612260091", TicketStatusEnum.ASSIGNED, warnUntil, 0, null);
+        // 不命中：窗口之外（早于 now / 晚于 warnUntil）/ 已预警(1) / 已超时(2) / 待验收 / 已关闭 / 已解决
+        insertSlaTicket("T202612260092", TicketStatusEnum.PROCESSING, now.minusSeconds(1), 0, null);
+        insertSlaTicket("T202612260093", TicketStatusEnum.PROCESSING, warnUntil.plusSeconds(1), 0, null);
+        insertSlaTicket("T202612260094", TicketStatusEnum.PROCESSING, now.plusMinutes(10), 1, null);
+        insertSlaTicket("T202612260095", TicketStatusEnum.PROCESSING, now.plusMinutes(10), 2, null);
+        insertSlaTicket("T202612260096", TicketStatusEnum.PENDING_ACCEPT, now.plusMinutes(10), 0, null);
+        insertSlaTicket("T202612260097", TicketStatusEnum.CLOSED, now.plusMinutes(10), 0, null);
+        insertSlaTicket("T202612260098", TicketStatusEnum.PROCESSING, now.plusMinutes(10), 0, now.minusSeconds(1));
+
+        var list = ticketMapper.selectWarningSlaList(0L, now, warnUntil, 10);
+        assertEquals(2, list.size());
+        assertEquals(hit1.getId(), list.get(0).getId());
+        assertEquals(hit2.getId(), list.get(1).getId());
+        // 游标翻页
+        var next = ticketMapper.selectWarningSlaList(hit1.getId(), now, warnUntil, 1);
+        assertEquals(1, next.size());
+        assertEquals(hit2.getId(), next.get(0).getId());
+        assertTrue(ticketMapper.selectWarningSlaList(hit2.getId(), now, warnUntil, 10).isEmpty());
+    }
+
+    private TicketDO insertSlaTicket(String ticketNo, TicketStatusEnum status, LocalDateTime slaDueTime,
+                                     Integer slaStatus, LocalDateTime resolvedTime) {
+        TicketDO ticket = buildTicket(ticketNo);
+        ticket.setStatus(status.getStatus());
+        ticket.setSlaDueTime(slaDueTime);
+        ticket.setSlaStatus(slaStatus);
+        ticket.setResolvedTime(resolvedTime);
+        ticketMapper.insert(ticket);
+        return ticket;
     }
 
     private static TicketDO buildTicket(String ticketNo) {

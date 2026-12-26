@@ -17,7 +17,9 @@ import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketCreateReqVO
 import cn.iocoder.yudao.module.itsm.controller.admin.ticket.vo.TicketPageReqVO;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
+import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.itsm.service.sla.SlaService;
 import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
 import cn.iocoder.yudao.module.system.api.user.dto.AdminUserRespDTO;
 import jakarta.annotation.Resource;
@@ -68,7 +70,7 @@ public class TicketServiceImpl implements TicketService {
     /**
      * SLA 状态：正常
      */
-    private static final Integer SLA_STATUS_NORMAL = 0;
+    private static final Integer SLA_STATUS_NORMAL = SlaStatusEnum.NORMAL.getStatus();
 
     @Resource
     private TicketMapper ticketMapper;
@@ -88,16 +90,24 @@ public class TicketServiceImpl implements TicketService {
     @Resource
     private AdminUserApi adminUserApi;
 
+    @Resource
+    private SlaService slaService;
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
         // 1. 插入工单
         TicketDO ticket = BeanUtils.toBean(createReqVO, TicketDO.class);
+        LocalDateTime createTime = LocalDateTime.now();
+        ticket.setCreateTime(createTime);
         ticket.setTicketNo(generateTicketNo());
         ticket.setStatus(TicketStatusEnum.NEW.getStatus());
         ticket.setReporterId(reporterId);
         ticket.setReporterDeptId(reporterDeptId);
         ticket.setSlaStatus(SLA_STATUS_NORMAL);
+        // SLA 截止时间：按 (分类 + 优先级) 匹配 SLA 规则，sla_due_time = 建单时间 + duration_minutes；
+        // 没有匹配规则（或规则时限非法）时保持 null，表示这张工单没有 SLA，扫描不会处理它（设计文档 §6.4）
+        ticket.setSlaDueTime(slaService.calculateSlaDueTime(ticket.getCategoryId(), ticket.getPriority(), createTime));
         ticketMapper.insert(ticket);
         // 2. 启动 Flowable 流程实例，回写 processInstanceId（同一事务：发起失败则整单回滚）
         //    注意：启动时会同步触发 assign 节点的 TASK_CREATED，此时 processInstanceId 还没回写，

@@ -19,4 +19,8 @@ public interface ErrorCodeConstants {
     ErrorCode TICKET_NOT_ASSIGNEE = new ErrorCode(1_070_000_006, "只有被分派的处理人可以接单");
     ErrorCode TICKET_ASSIGNEE_INVALID = new ErrorCode(1_070_000_007, "处理人不存在或已被禁用");
 
+    // ========== SLA 规则 1-070-001-000 ==========
+    ErrorCode SLA_RULE_NOT_EXISTS = new ErrorCode(1_070_001_000, "SLA 规则不存在");
+    ErrorCode SLA_RULE_DUPLICATE = new ErrorCode(1_070_001_001, "该分类与优先级的 SLA 规则已存在");
+
 }

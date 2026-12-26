@@ -13,6 +13,7 @@ import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.TicketPriorityEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.itsm.service.sla.SlaService;
 import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
 import jakarta.annotation.Resource;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -72,6 +75,9 @@ public class TicketServiceTest extends BaseDbUnitTest {
     @MockitoBean
     private AdminUserApi adminUserApi;
 
+    @MockitoBean
+    private SlaService slaService;
+
     // ========== createTicket ==========
 
     @Test
@@ -100,6 +106,40 @@ public class TicketServiceTest extends BaseDbUnitTest {
         assertEquals("无法登录系统", ticket.getContent());
         assertEquals(10L, ticket.getCategoryId());
         assertEquals(TicketPriorityEnum.HIGH.getPriority(), ticket.getPriority());
+    }
+
+    @Test
+    public void testCreateTicket_slaDueTimeFromRule() {
+        // 准备参数：SLA 规则（分类 10 + 高优先级 → 120 分钟）
+        TicketCreateReqVO reqVO = buildCreateReqVO("登录失败").setCategoryId(10L)
+                .setPriority(TicketPriorityEnum.HIGH.getPriority());
+        LocalDateTime dueTime = LocalDateTime.of(2026, 12, 26, 12, 0);
+        when(slaService.calculateSlaDueTime(eq(10L), eq(TicketPriorityEnum.HIGH.getPriority()), any(LocalDateTime.class)))
+                .thenReturn(dueTime);
+        when(ticketFlowService.startFlow(any())).thenReturn("process-instance-sla");
+        // 调用
+        Long id = ticketService.createTicket(1L, 100L, reqVO);
+        // 断言：建单时按规则写入 sla_due_time，sla_status 仍为 0 正常
+        TicketDO ticket = ticketMapper.selectById(id);
+        assertEquals(dueTime, ticket.getSlaDueTime());
+        assertEquals(0, ticket.getSlaStatus());
+        // 断言：计算截止时间用的是建单时间（与 create_time 一致，只要求同一次调用传入非空时间）
+        verify(slaService).calculateSlaDueTime(eq(10L), eq(TicketPriorityEnum.HIGH.getPriority()), any(LocalDateTime.class));
+    }
+
+    @Test
+    public void testCreateTicket_noSlaRule_dueTimeNull() {
+        // 场景：没有匹配的 SLA 规则（SlaService 返回 null）→ 工单没有 SLA，扫描不会处理它
+        TicketCreateReqVO reqVO = buildCreateReqVO("没有 SLA 规则的工单").setCategoryId(99L);
+        when(slaService.calculateSlaDueTime(eq(99L), eq(TicketPriorityEnum.MEDIUM.getPriority()), any(LocalDateTime.class)))
+                .thenReturn(null);
+        when(ticketFlowService.startFlow(any())).thenReturn("process-instance-no-sla");
+        // 调用
+        Long id = ticketService.createTicket(1L, 100L, reqVO);
+        // 断言
+        TicketDO ticket = ticketMapper.selectById(id);
+        assertNull(ticket.getSlaDueTime());
+        assertEquals(0, ticket.getSlaStatus());
     }
 
     @Test

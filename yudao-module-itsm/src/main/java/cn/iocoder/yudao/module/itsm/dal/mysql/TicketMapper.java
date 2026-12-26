@@ -1,12 +1,15 @@
 package cn.iocoder.yudao.module.itsm.dal.mysql;
 
 import cn.iocoder.yudao.framework.mybatis.core.mapper.BaseMapperX;
+import cn.iocoder.yudao.framework.mybatis.core.query.LambdaQueryWrapperX;
 import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
+import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import org.apache.ibatis.annotations.Mapper;
 
 import java.time.LocalDateTime;
+import java.util.List;
 
 /**
  * ITSM 工单 Mapper
@@ -151,6 +154,94 @@ public interface TicketMapper extends BaseMapperX<TicketDO> {
                 new LambdaUpdateWrapper<TicketDO>()
                         .eq(TicketDO::getId, id)
                         .ne(TicketDO::getStatus, TicketStatusEnum.CLOSED.getStatus()));
+    }
+
+    // ========== SLA 扫描（Task 6，设计文档 §6.4） ==========
+
+    /**
+     * 查询「已超时」候选工单（按 id 游标分批）
+     *
+     * 口径：{@code sla_due_time < now}，且未解决（{@code resolved_time IS NULL}）、
+     * 不在「待验收 / 已关闭」（待验收暂停、关闭停表），且尚未标记为「已超时」（{@code sla_status <> 2}）。
+     *
+     * @param lastId 上一批最后一条的 id（游标，首批传 0）
+     * @param now    扫描时间
+     * @param limit  单批条数
+     * @return 候选工单列表（按 id 升序）
+     */
+    default List<TicketDO> selectOverdueSlaList(long lastId, LocalDateTime now, int limit) {
+        return selectListLimitN(new LambdaQueryWrapperX<TicketDO>()
+                .gt(TicketDO::getId, lastId)
+                .isNotNull(TicketDO::getSlaDueTime)
+                .lt(TicketDO::getSlaDueTime, now)
+                .isNull(TicketDO::getResolvedTime)
+                .notIn(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus(),
+                        TicketStatusEnum.CLOSED.getStatus())
+                .ne(TicketDO::getSlaStatus, SlaStatusEnum.OVERDUE.getStatus())
+                .orderByAsc(TicketDO::getId), limit);
+    }
+
+    /**
+     * 查询「即将超时」候选工单（按 id 游标分批）
+     *
+     * 口径：{@code sla_due_time ∈ [now, warnUntil]}，且未解决、不在「待验收 / 已关闭」、
+     * SLA 状态为「正常」（{@code sla_status = 0}，还没预警过）。
+     * 注意：warnUntil 用所有规则中最大的提前量粗筛，具体某张工单是否落在它匹配规则的预警窗口内由 Service 再判断。
+     *
+     * @param lastId    上一批最后一条的 id（游标，首批传 0）
+     * @param now       扫描时间（窗口下界，闭区间）
+     * @param warnUntil 粗筛窗口上界（now + 最大预警分钟数，闭区间）
+     * @param limit     单批条数
+     * @return 候选工单列表（按 id 升序）
+     */
+    default List<TicketDO> selectWarningSlaList(long lastId, LocalDateTime now, LocalDateTime warnUntil, int limit) {
+        return selectListLimitN(new LambdaQueryWrapperX<TicketDO>()
+                .gt(TicketDO::getId, lastId)
+                .ge(TicketDO::getSlaDueTime, now)
+                .le(TicketDO::getSlaDueTime, warnUntil)
+                .isNull(TicketDO::getResolvedTime)
+                .notIn(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus(),
+                        TicketStatusEnum.CLOSED.getStatus())
+                .eq(TicketDO::getSlaStatus, SlaStatusEnum.NORMAL.getStatus())
+                .orderByAsc(TicketDO::getId), limit);
+    }
+
+    /**
+     * 标记 SLA 即将超时（CAS 条件更新）：sla_status = 1
+     *
+     * 条件：当前 sla_status = 0（正常）、未解决、状态不是待验收/已关闭——
+     * 并发扫描 / 扫描期间工单恰好被提交验收时，只有一个调用方能更新成功。
+     * 用「实体」形式触发 MetaObjectHandler.updateFill 刷新审计字段。
+     *
+     * @param id 工单编号
+     * @return 更新行数；0 表示状态已变化（已预警 / 已解决 / 已待验收或关闭）
+     */
+    default int markSlaWarning(Long id) {
+        return update(new TicketDO().setSlaStatus(SlaStatusEnum.WARNING.getStatus()),
+                new LambdaUpdateWrapper<TicketDO>()
+                        .eq(TicketDO::getId, id)
+                        .eq(TicketDO::getSlaStatus, SlaStatusEnum.NORMAL.getStatus())
+                        .isNull(TicketDO::getResolvedTime)
+                        .notIn(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus(),
+                                TicketStatusEnum.CLOSED.getStatus()));
+    }
+
+    /**
+     * 标记 SLA 已超时（CAS 条件更新）：sla_status = 2
+     *
+     * 条件：当前 sla_status <> 2（正常或即将超时都可以升级为已超时）、未解决、状态不是待验收/已关闭。
+     *
+     * @param id 工单编号
+     * @return 更新行数；0 表示已经是已超时 / 已解决 / 已待验收或关闭
+     */
+    default int markSlaOverdue(Long id) {
+        return update(new TicketDO().setSlaStatus(SlaStatusEnum.OVERDUE.getStatus()),
+                new LambdaUpdateWrapper<TicketDO>()
+                        .eq(TicketDO::getId, id)
+                        .ne(TicketDO::getSlaStatus, SlaStatusEnum.OVERDUE.getStatus())
+                        .isNull(TicketDO::getResolvedTime)
+                        .notIn(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus(),
+                                TicketStatusEnum.CLOSED.getStatus()));
     }
 
 }

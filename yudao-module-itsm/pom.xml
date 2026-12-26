@@ -30,6 +30,18 @@
             <artifactId>yudao-spring-boot-starter-biz-tenant</artifactId>
         </dependency>
 
+        <!-- 定时任务相关：Quartz JobHandler（SLA 扫描任务） -->
+        <dependency>
+            <groupId>cn.iocoder.boot</groupId>
+            <artifactId>yudao-spring-boot-starter-job</artifactId>
+        </dependency>
+
+        <!-- Redis 相关：SLA 已通知标记（StringRedisTemplate） -->
+        <dependency>
+            <groupId>cn.iocoder.boot</groupId>
+            <artifactId>yudao-spring-boot-starter-redis</artifactId>
+        </dependency>
+
         <!-- Web 相关 -->
         <dependency>
             <groupId>cn.iocoder.boot</groupId>
@@ -40,10 +52,16 @@
             <artifactId>yudao-spring-boot-starter-security</artifactId>
         </dependency>
 
-        <!-- 服务保障相关：幂等（@Idempotent）等 -->
+        <!-- 服务保障相关：幂等（@Idempotent）、分布式锁（@Lock4j）等 -->
         <dependency>
             <groupId>cn.iocoder.boot</groupId>
             <artifactId>yudao-spring-boot-starter-protection</artifactId>
+        </dependency>
+        <!-- 分布式锁（lock4j-redisson）：SLA 通知防重（@Lock4j）。
+             注意：starter-protection 里 lock4j 是 optional，需显式引入；redisson-spring-boot-starter 由 yudao-dependencies 排除，复用 starter-redis 的 RedissonClient -->
+        <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>lock4j-redisson-spring-boot-starter</artifactId>
         </dependency>
 
         <!-- DB 相关 -->

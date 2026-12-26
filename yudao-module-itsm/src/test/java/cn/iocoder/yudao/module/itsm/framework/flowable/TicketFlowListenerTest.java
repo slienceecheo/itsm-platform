@@ -38,6 +38,7 @@ import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.TicketPriorityEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
+import cn.iocoder.yudao.module.itsm.service.sla.SlaService;
 import cn.iocoder.yudao.module.itsm.service.ticket.TicketFlowService;
 import cn.iocoder.yudao.module.itsm.service.ticket.TicketFlowServiceImpl;
 import cn.iocoder.yudao.module.itsm.service.ticket.TicketServiceImpl;
@@ -163,6 +164,8 @@ public class TicketFlowListenerTest {
     private BpmProcessIdRedisDAO processIdRedisDAO;
     @MockitoBean
     private AdminUserApi adminUserApi;
+    @MockitoBean
+    private SlaService slaService;
     @MockitoBean
     private DeptApi deptApi;
     @MockitoBean
