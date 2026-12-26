@@ -51,6 +51,12 @@
             <artifactId>yudao-module-bpm</artifactId>
             <version>${revision}</version>
         </dependency>
+        <!-- ITSM 运维工单平台 -->
+        <dependency>
+            <groupId>cn.iocoder.boot</groupId>
+            <artifactId>yudao-module-itsm</artifactId>
+            <version>${revision}</version>
+        </dependency>
         <!-- 支付服务。默认注释，保证编译速度 -->
 <!--        <dependency>-->
 <!--            <groupId>cn.iocoder.boot</groupId>-->
