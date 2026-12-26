@@ -373,7 +373,8 @@ public class TicketFlowTest {
         Task task = getRunningTask(ticket.getProcessInstanceId());
         assertEquals(TicketFlowService.TASK_DEFINE_KEY_ASSIGN, task.getTaskDefinitionKey());
         assertEquals("分派", task.getName());
-        // 断言：工单状态仍是 NEW（状态投影由 Task 4 的监听器负责，本任务不改状态）
+        // 断言：本测试上下文未注册 TicketFlowListener，故状态仍是 NEW（验证 startFlow 自身不写状态机）；
+        //      生产环境由监听器把 assign 节点的 TASK_CREATED 投影为 1 已分配，见 TicketFlowListenerTest
         assertEquals(TicketStatusEnum.NEW.getStatus(), ticket.getStatus());
     }
 

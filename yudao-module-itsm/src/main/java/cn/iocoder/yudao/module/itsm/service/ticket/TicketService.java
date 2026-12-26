@@ -46,4 +46,18 @@ public interface TicketService {
      */
     void updateTicketStatus(Long id, TicketStatusEnum from, TicketStatusEnum to);
 
+    /**
+     * 接单：处理人接单，工单状态 1 已分配 → 2 处理中，并写入接单时间
+     *
+     * 「接单」是工单自己的动作，不是 Flowable 事件（设计文档 §6.3）：Flowable 在处理节点上
+     * 没有「开始处理」事件，所以在「已分配」和「处理中」之间用这个动作过渡。
+     *
+     * CAS 条件更新：只有当前状态是「已分配」才更新为「处理中」；工单不存在抛 {@code TICKET_NOT_EXISTS}，
+     * 状态不是「已分配」（如重复接单、并发接单）抛 {@code TICKET_STATUS_CHANGED}。
+     *
+     * @param ticketId 工单编号
+     * @param userId   接单人编号（Task 5 会校验是否为被分派人；本任务先透传）
+     */
+    void acceptTicket(Long ticketId, Long userId);
+
 }

@@ -12,11 +12,13 @@ import cn.iocoder.yudao.module.itsm.dal.dataobject.TicketDO;
 import cn.iocoder.yudao.module.itsm.dal.mysql.TicketMapper;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
 import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 
@@ -31,6 +33,7 @@ import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATU
  */
 @Service
 @Validated
+@Slf4j
 public class TicketServiceImpl implements TicketService {
 
     /**
@@ -68,6 +71,8 @@ public class TicketServiceImpl implements TicketService {
         ticket.setSlaStatus(SLA_STATUS_NORMAL);
         ticketMapper.insert(ticket);
         // 2. 启动 Flowable 流程实例，回写 processInstanceId（同一事务：发起失败则整单回滚）
+        //    注意：启动时会同步触发 assign 节点的 TASK_CREATED，此时 processInstanceId 还没回写，
+        //    TicketFlowListener 用流程实例的 businessKey（= 工单编号）兜底查工单并投影为「已分配」。
         String processInstanceId = ticketFlowService.startFlow(ticket);
         ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setProcessInstanceId(processInstanceId));
         return ticket.getId();
@@ -106,6 +111,25 @@ public class TicketServiceImpl implements TicketService {
         // 3. CAS 条件更新：只有当前状态等于 from 时才更新为 to，防止并发改乱状态
         //    注意：这是「并发控制」，不是「幂等」——幂等由 Controller 的 @Idempotent 负责
         int updateCount = ticketMapper.updateStatus(id, from.getStatus(), to.getStatus());
+        if (updateCount == 0) {
+            throw exception(TICKET_STATUS_CHANGED);
+        }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void acceptTicket(Long ticketId, Long userId) {
+        // 1. 校验工单存在（CAS 影响 0 行时，需要区分「不存在」和「状态不是已分配」）
+        if (ticketMapper.selectById(ticketId) == null) {
+            throw exception(TICKET_NOT_EXISTS);
+        }
+        // 2. CAS 条件更新：只有当前状态是「已分配」时才更新为「处理中」，并写入接单时间
+        //    重复接单 / 并发接单时只有一次能成功，其余抛 TICKET_STATUS_CHANGED（设计文档 §6.3/§6.8.3）
+        //    注意：userId 目前在 Task 4 只用于日志（审计字段按登录用户自动填充）；
+        //    「只能是分派人接单」的权限校验在 Task 5 的接单接口里做（届时 assigneeId 才有值）
+        log.debug("[acceptTicket][工单({}) 由用户({}) 接单]", ticketId, userId);
+        LocalDateTime acceptedTime = LocalDateTime.now();
+        int updateCount = ticketMapper.accept(ticketId, acceptedTime);
         if (updateCount == 0) {
             throw exception(TICKET_STATUS_CHANGED);
         }
