@@ -24,12 +24,14 @@ import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
 import cn.iocoder.yudao.module.itsm.mq.TicketEvent;
 import cn.iocoder.yudao.module.itsm.mq.TicketEventPublisher;
 import cn.iocoder.yudao.module.itsm.service.sla.SlaService;
+import cn.iocoder.yudao.module.itsm.service.ticket.cache.TicketCacheService;
 import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
 import cn.iocoder.yudao.module.system.api.user.dto.AdminUserRespDTO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.task.api.Task;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
@@ -99,6 +101,25 @@ public class TicketServiceImpl implements TicketService {
     private SlaService slaService;
 
     /**
+     * 工单详情缓存 Service（设计文档 §6.8.1）
+     *
+     * 用 ObjectProvider 软依赖：本模块的单测切片（@Import(TicketServiceImpl.class)）不装 Redis / 缓存 Bean，
+     * 没有缓存服务时直接查 DB（写操作也只是跳过 evict），不影响既有测试。
+     */
+    @Resource
+    private ObjectProvider<TicketCacheService> ticketCacheServiceProvider;
+
+    /**
+     * 深分页阈值：offset 超过该值走延迟关联 SQL（设计文档 §6.8.2）
+     *
+     * 默认 1000（约 pageNo * pageSize 超过 1000 行），可用配置项 {@code yudao.itsm.ticket.deep-page-offset-threshold} 覆盖。
+     */
+    public static final long DEFAULT_DEEP_PAGE_OFFSET_THRESHOLD = 1000L;
+
+    @Value("${yudao.itsm.ticket.deep-page-offset-threshold:1000}")
+    private long deepPageOffsetThreshold = DEFAULT_DEEP_PAGE_OFFSET_THRESHOLD;
+
+    /**
      * 工单事件发布器（设计文档 §6.6：local / redis / rabbitmq 三选一）
      *
      * 用 ObjectProvider 软依赖：本模块的单测切片（@Import(TicketServiceImpl.class)）不装 MQ 基础设施，
@@ -128,6 +149,8 @@ public class TicketServiceImpl implements TicketService {
         //    TicketFlowListener 用流程实例的 businessKey（= 工单编号）兜底查工单并投影为「已分配」。
         String processInstanceId = ticketFlowService.startFlow(ticket);
         ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setProcessInstanceId(processInstanceId));
+        // 2.1 写时失效：建单后清掉可能的空值标记（此前无人查过，这里防御性清一次，避免极端情况下 30s 内读不到）
+        evictTicketCache(ticket.getId());
         // 3. 发布「工单已创建」事件（事务提交后发送：监听器重新读库拿最新数据；索引 upsert / 兜底同步）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_CREATED, ticket, null);
         return ticket.getId();
@@ -135,6 +158,13 @@ public class TicketServiceImpl implements TicketService {
 
     @Override
     public PageResult<TicketDO> getTicketPage(TicketPageReqVO pageReqVO) {
+        // 深分页（设计文档 §6.8.2）：offset 超过阈值走延迟关联 SQL（JOIN (SELECT id ... LIMIT ?, ?)）。
+        // 延迟关联只支持 status / priority 两个过滤条件（走 idx_status_priority），
+        // 带关键词 / 创建时间范围时退回普通分页（这些条件需要模糊/范围过滤，延迟关联收益不大且复杂）。
+        if (isDeepPage(pageReqVO) && StrUtil.isBlank(pageReqVO.getKeyword())
+                && pageReqVO.getCreateTime() == null) {
+            return getTicketPageByDeferredJoin(pageReqVO);
+        }
         return ticketMapper.selectPage(pageReqVO, new LambdaQueryWrapperX<TicketDO>()
                 .eqIfPresent(TicketDO::getStatus, pageReqVO.getStatus())
                 .eqIfPresent(TicketDO::getPriority, pageReqVO.getPriority())
@@ -147,9 +177,71 @@ public class TicketServiceImpl implements TicketService {
                 .orderByDesc(TicketDO::getId));
     }
 
+    /**
+     * 是否深分页（offset 超过阈值）
+     *
+     * @param pageReqVO 分页查询
+     * @return 是否走延迟关联
+     */
+    private boolean isDeepPage(TicketPageReqVO pageReqVO) {
+        if (pageReqVO.getPageNo() == null || pageReqVO.getPageSize() == null) {
+            return false;
+        }
+        long offset = (long) (pageReqVO.getPageNo() - 1) * pageReqVO.getPageSize();
+        return offset > deepPageOffsetThreshold;
+    }
+
+    /**
+     * 深分页：延迟关联 SQL（先取 id 再回表，设计文档 §6.8.2）
+     *
+     * @param pageReqVO 分页查询（仅 status / priority 过滤）
+     * @return 工单分页
+     */
+    private PageResult<TicketDO> getTicketPageByDeferredJoin(TicketPageReqVO pageReqVO) {
+        Long tenantId = TenantContextHolder.getRequiredTenantId();
+        long offset = (long) (pageReqVO.getPageNo() - 1) * pageReqVO.getPageSize();
+        List<TicketDO> list = ticketMapper.selectPageByDeferredJoin(tenantId, pageReqVO.getStatus(),
+                pageReqVO.getPriority(), offset, pageReqVO.getPageSize());
+        long total = ticketMapper.selectCountByDeferredJoin(tenantId, pageReqVO.getStatus(), pageReqVO.getPriority());
+        return new PageResult<>(list, total);
+    }
+
     @Override
     public TicketDO getTicket(Long id) {
-        return ticketMapper.selectById(id);
+        TicketCacheService cacheService = getTicketCacheService();
+        if (cacheService == null) {
+            return ticketMapper.selectById(id);
+        }
+        return cacheService.get(id);
+    }
+
+    /**
+     * 写时失效：工单行变更后删除详情缓存（设计文档 §6.8.1）
+     *
+     * 缓存服务是软依赖：单测切片没有缓存 Bean 时跳过。
+     *
+     * @param id 工单编号
+     */
+    private void evictTicketCache(Long id) {
+        TicketCacheService cacheService = getTicketCacheService();
+        if (cacheService == null) {
+            return;
+        }
+        try {
+            cacheService.evict(id);
+        } catch (Exception ex) {
+            // 缓存是旁路：删除失败只记日志，不能回滚已经完成的工单状态变更（TTL 5min 兜底）
+            log.warn("[evictTicketCache][工单({}) 删除详情缓存失败：{}]", id, ex.getMessage());
+        }
+    }
+
+    /**
+     * 取工单详情缓存 Service（软依赖）
+     *
+     * @return 缓存 Service；未装配返回 null
+     */
+    private TicketCacheService getTicketCacheService() {
+        return ticketCacheServiceProvider != null ? ticketCacheServiceProvider.getIfAvailable() : null;
     }
 
     @Override
@@ -169,6 +261,8 @@ public class TicketServiceImpl implements TicketService {
         if (updateCount == 0) {
             throw exception(TICKET_STATUS_CHANGED);
         }
+        // 3.1 写时失效：工单状态变更后删除详情缓存（设计文档 §6.8.1）
+        evictTicketCache(id);
         // 4. 发布「工单已更新」事件（同步搜索索引；无通知）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, id, null);
     }
@@ -195,6 +289,8 @@ public class TicketServiceImpl implements TicketService {
         if (updateCount == 0) {
             throw exception(TICKET_STATUS_CHANGED);
         }
+        // 3.1 写时失效：接单（1 → 2）后删除详情缓存（设计文档 §6.8.1）
+        evictTicketCache(ticketId);
         // 4. 发布「工单已更新」事件（接单 1 → 2，同步搜索索引）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, ticketId, null);
     }
@@ -222,6 +318,8 @@ public class TicketServiceImpl implements TicketService {
                 .setNextAssignees(Map.of(TicketFlowService.TASK_DEFINE_KEY_HANDLE, List.of(assigneeUserId))));
         // 6. 写回工单处理人（Task 4 留下的「assignee_id 没有写入方」在这里补齐），并清空上一次的接单时间
         ticketMapper.assign(ticketId, assigneeUserId);
+        // 6.1 写时失效：分派后删除详情缓存（设计文档 §6.8.1）
+        evictTicketCache(ticketId);
         // 7. 发布「工单已分派」事件（通知处理人 itsm_ticket_assigned + 同步搜索索引）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_ASSIGNED, ticket, null);
     }
@@ -242,6 +340,8 @@ public class TicketServiceImpl implements TicketService {
             // 状态投影是监听器同步完成的，理论上不会走到这里；记录日志便于排查乱序，不影响流程
             log.warn("[completeTicket][工单({}) 状态未投影为待验收，跳过写解决时间]", ticketId);
         }
+        // 4.1 写时失效：处理完成后删除详情缓存（设计文档 §6.8.1）
+        evictTicketCache(ticketId);
         // 5. 发布「工单已更新」事件（3 待验收 + 解决时间，同步搜索索引）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, ticketId, null);
     }
@@ -260,6 +360,9 @@ public class TicketServiceImpl implements TicketService {
         bpmTaskUpdateService.approveTask(operatorUserId, new BpmTaskApproveReqVO()
                 .setId(acceptTask.getId()).setReason("验收通过")
                 .setVariables(Map.of(TicketFlowService.VARIABLE_OUTCOME, TicketFlowService.OUTCOME_APPROVED)));
+        // 3.1 写时失效：验收通过（流程结束 → 监听器把工单置为 4 已关闭）后删除详情缓存
+        //      （用 evict 而不是 update：删除会在事务提交后执行，监听器对关闭状态的写也在同一事务里）
+        evictTicketCache(ticketId);
         // 4. 发布「工单已更新」事件（4 已关闭，同步搜索索引）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_UPDATED, ticketId, null);
     }
@@ -277,6 +380,8 @@ public class TicketServiceImpl implements TicketService {
                 .setId(acceptTask.getId()).setReason(reason));
         // 4. 清空解决时间，SLA 恢复计时（设计文档 §6.4：驳回回到处理中时继续计时）
         ticketMapper.clearResolvedTime(ticketId);
+        // 4.1 写时失效：验收驳回后删除详情缓存（设计文档 §6.8.1）
+        evictTicketCache(ticketId);
         // 5. 发布「工单已退回」事件（通知处理人 itsm_ticket_rejected + 同步搜索索引）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_REJECTED, ticket, reason);
     }
@@ -294,6 +399,8 @@ public class TicketServiceImpl implements TicketService {
                 .setId(handleTask.getId()).setReason(reason));
         // 4. 清空处理人与接单时间：回到「已分配」等重新分派，避免把旧处理人当成当前处理人
         ticketMapper.clearAssignee(ticketId);
+        // 4.1 写时失效：处理人退回后删除详情缓存（设计文档 §6.8.1）
+        evictTicketCache(ticketId);
         // 5. 发布「工单已退回」事件（assignee 已清空 → 通知提交人 itsm_ticket_rejected + 同步搜索索引）
         publishEventAfterCommit(TicketEventTypeEnum.TICKET_REJECTED, ticket, reason);
     }

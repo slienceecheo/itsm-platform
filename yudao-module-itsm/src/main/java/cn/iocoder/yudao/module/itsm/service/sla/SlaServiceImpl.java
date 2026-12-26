@@ -12,6 +12,7 @@ import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketEventTypeEnum;
 import cn.iocoder.yudao.module.itsm.mq.TicketEvent;
 import cn.iocoder.yudao.module.itsm.mq.TicketEventPublisher;
+import cn.iocoder.yudao.module.itsm.service.ticket.cache.TicketCacheService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -72,6 +73,15 @@ public class SlaServiceImpl implements SlaService {
     private ObjectProvider<TicketEventPublisher> ticketEventPublisherProvider;
 
     /**
+     * 工单详情缓存（可选，软依赖）：SLA 状态标记后写时失效（设计文档 §6.8.1）
+     *
+     * 用 ObjectProvider 软依赖：单测切片（@Import(SlaServiceImpl.class, SlaNotifyDispatcher.class)）
+     * 不装缓存 / Redis，没有缓存服务时跳过 evict。
+     */
+    @Resource
+    private ObjectProvider<TicketCacheService> ticketCacheServiceProvider;
+
+    /**
      * 单批扫描条数（避免一次扫全部工单）
      */
     @Value("${yudao.itsm.sla.scan-batch-size:200}")
@@ -109,6 +119,7 @@ public class SlaServiceImpl implements SlaService {
                 }
                 processed++;
                 ticket.setSlaStatus(SlaStatusEnum.OVERDUE.getStatus());
+                evictTicketCacheQuietly(ticket.getId());
                 publishUpdatedQuietly(ticket);
                 notifyQuietly(ticket, SlaNotifyLevelEnum.OVERDUE);
             }
@@ -168,6 +179,7 @@ public class SlaServiceImpl implements SlaService {
                 }
                 processed++;
                 ticket.setSlaStatus(SlaStatusEnum.WARNING.getStatus());
+                evictTicketCacheQuietly(ticket.getId());
                 publishUpdatedQuietly(ticket);
                 notifyQuietly(ticket, SlaNotifyLevelEnum.WARNING);
             }
@@ -193,6 +205,26 @@ public class SlaServiceImpl implements SlaService {
         } catch (Exception ex) {
             log.warn("[notifyQuietly][工单({}) 级别({}) SLA 通知未发送：{}]",
                     ticket.getId(), level.getLevel(), ex.getMessage());
+        }
+    }
+
+    /**
+     * 写时失效：删除工单详情缓存（设计文档 §6.8.1；缓存是旁路，没有缓存服务 / 异常都跳过）
+     *
+     * @param ticketId 工单编号
+     */
+    private void evictTicketCacheQuietly(Long ticketId) {
+        if (ticketCacheServiceProvider == null) {
+            return;
+        }
+        TicketCacheService cacheService = ticketCacheServiceProvider.getIfAvailable();
+        if (cacheService == null) {
+            return;
+        }
+        try {
+            cacheService.evict(ticketId);
+        } catch (Exception ex) {
+            log.warn("[evictTicketCacheQuietly][工单({}) 删除详情缓存失败：{}]", ticketId, ex.getMessage());
         }
     }
 

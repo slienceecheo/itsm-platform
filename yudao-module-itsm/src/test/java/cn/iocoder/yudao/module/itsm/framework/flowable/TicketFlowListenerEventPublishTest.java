@@ -45,6 +45,9 @@ public class TicketFlowListenerEventPublishTest extends BaseMockitoUnitTest {
     private TicketFlowListener listener;
     private final List<TicketEvent> published = new ArrayList<>();
 
+    @Mock
+    private cn.iocoder.yudao.module.itsm.service.ticket.cache.TicketCacheService ticketCacheService;
+
     @BeforeEach
     public void setUp() {
         listener = new TicketFlowListener();
@@ -54,6 +57,11 @@ public class TicketFlowListenerEventPublishTest extends BaseMockitoUnitTest {
         ObjectProvider<TicketEventPublisher> provider = mock(ObjectProvider.class);
         lenient().when(provider.getIfAvailable()).thenReturn(publisher);
         ReflectionTestUtils.setField(listener, "ticketEventPublisherProvider", provider);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<cn.iocoder.yudao.module.itsm.service.ticket.cache.TicketCacheService> cacheProvider =
+                mock(ObjectProvider.class);
+        lenient().when(cacheProvider.getIfAvailable()).thenReturn(ticketCacheService);
+        ReflectionTestUtils.setField(listener, "ticketCacheServiceProvider", cacheProvider);
     }
 
     @Test
@@ -111,6 +119,68 @@ public class TicketFlowListenerEventPublishTest extends BaseMockitoUnitTest {
         listener.onEvent(buildTaskCreatedEvent("pi-1", TicketFlowService.TASK_DEFINE_KEY_ASSIGN));
 
         verify(ticketMapper).updateStatusIfNotEqual(eq(10L), eq(TicketStatusEnum.ASSIGNED.getStatus()));
+    }
+
+    // ========== 写时失效（设计文档 §6.8.1） ==========
+
+    @Test
+    public void testProjection_evictsTicketCache() {
+        // 投影成功 → 删除工单详情缓存
+        TicketDO ticket = buildTicket(TicketStatusEnum.NEW);
+        when(ticketMapper.selectByProcessInstanceId("pi-1")).thenReturn(ticket);
+        when(ticketMapper.updateStatusIfNotEqual(10L, TicketStatusEnum.ASSIGNED.getStatus())).thenReturn(1);
+
+        listener.onEvent(buildTaskCreatedEvent("pi-1", TicketFlowService.TASK_DEFINE_KEY_ASSIGN));
+
+        verify(ticketCacheService).evict(10L);
+    }
+
+    @Test
+    public void testProjection_noChange_noEvict() {
+        // 重复事件（条件更新影响 0 行）→ 不 evict
+        TicketDO ticket = buildTicket(TicketStatusEnum.ASSIGNED);
+        when(ticketMapper.selectByProcessInstanceId("pi-1")).thenReturn(ticket);
+        when(ticketMapper.updateStatusIfNotEqual(10L, TicketStatusEnum.ASSIGNED.getStatus())).thenReturn(0);
+
+        listener.onEvent(buildTaskCreatedEvent("pi-1", TicketFlowService.TASK_DEFINE_KEY_ASSIGN));
+
+        verify(ticketCacheService, org.mockito.Mockito.never()).evict(anyLong());
+    }
+
+    @Test
+    public void testProcessInstanceApprove_closedTicket_evictsCache() {
+        // 流程结束（验收通过）→ 监听器把工单置为 4 已关闭 → 删除详情缓存
+        TicketDO ticket = buildTicket(TicketStatusEnum.PENDING_ACCEPT);
+        when(ticketMapper.selectByProcessInstanceId("pi-1")).thenReturn(ticket);
+        when(ticketMapper.close(eq(10L), any())).thenReturn(1);
+
+        listener.onApplicationEvent(buildProcessInstanceEvent("pi-1",
+                cn.iocoder.yudao.module.bpm.enums.task.BpmProcessInstanceStatusEnum.APPROVE.getStatus()));
+
+        verify(ticketCacheService).evict(10L);
+    }
+
+    @Test
+    public void testProcessInstanceApprove_closedTicket_evictsOnlyWhenClosed() {
+        // 重复事件（close 影响 0 行）→ 不 evict
+        TicketDO ticket = buildTicket(TicketStatusEnum.CLOSED);
+        when(ticketMapper.selectByProcessInstanceId("pi-1")).thenReturn(ticket);
+        when(ticketMapper.close(eq(10L), any())).thenReturn(0);
+
+        listener.onApplicationEvent(buildProcessInstanceEvent("pi-1",
+                cn.iocoder.yudao.module.bpm.enums.task.BpmProcessInstanceStatusEnum.APPROVE.getStatus()));
+
+        verify(ticketCacheService, org.mockito.Mockito.never()).evict(anyLong());
+    }
+
+    private static cn.iocoder.yudao.module.bpm.api.event.BpmProcessInstanceStatusEvent buildProcessInstanceEvent(
+            String processInstanceId, Integer status) {
+        cn.iocoder.yudao.module.bpm.api.event.BpmProcessInstanceStatusEvent event =
+                new cn.iocoder.yudao.module.bpm.api.event.BpmProcessInstanceStatusEvent("test");
+        event.setId(processInstanceId);
+        event.setProcessDefinitionKey(TicketFlowService.PROCESS_DEFINITION_KEY);
+        event.setStatus(status);
+        return event;
     }
 
     private static TicketDO buildTicket(TicketStatusEnum status) {

@@ -7,6 +7,8 @@ import cn.iocoder.yudao.module.itsm.enums.SlaStatusEnum;
 import cn.iocoder.yudao.module.itsm.enums.TicketStatusEnum;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -225,6 +227,71 @@ public interface TicketMapper extends BaseMapperX<TicketDO> {
                         .notIn(TicketDO::getStatus, TicketStatusEnum.PENDING_ACCEPT.getStatus(),
                                 TicketStatusEnum.CLOSED.getStatus()));
     }
+
+    // ========== 列表深分页（Task 9，设计文档 §6.8.2） ==========
+
+    /**
+     * 延迟关联（deferred join）查工单分页：先用覆盖索引取 id，再按 id 回表
+     *
+     * 解决 {@code SELECT * FROM itsm_ticket ORDER BY id DESC LIMIT 100000, 20} 要扫描 100020 行的问题
+     * （设计文档 §6.8.2）：
+     * <pre>
+     * SELECT t.* FROM itsm_ticket t
+     * JOIN (SELECT id FROM itsm_ticket WHERE tenant_id = ? AND status = ? ORDER BY id DESC LIMIT ?, ?) sub
+     *   ON t.id = sub.id
+     * ORDER BY t.id DESC
+     * </pre>
+     *
+     * 说明：
+     * <ul>
+     *     <li>租户条件 {@code tenant_id} 显式写在子查询里（AND 条件固定拼进 SQL，XML 不经过 MP 的 Wrapper 拼装，
+     *         这里用 {@code tenantId} 入参传入，而不是依赖基座租户拦截器——XML/注解 SQL 的租户改写
+     *         依赖 JSqlParser 对子查询的解析，显式写更稳且可单测）；</li>
+     *     <li>排序与分页查询保持一致：{@code ORDER BY id DESC}（分页查询用 {@code orderByDesc(TicketDO::getId)}）；</li>
+     *     <li>未删除 {@code deleted = 0} 也显式写上（注解 SQL 不走 MyBatis-Plus 逻辑删除的自动拼接）；</li>
+     *     <li>复杂过滤（关键词 / 优先级 / 创建时间）仍走 {@link BaseMapperX#selectPage}，本方法用于深分页场景
+     *         （offset 超过阈值时由 Service 选择），也支持 {@code priority} 过滤（走 {@code idx_status_priority}）。</li>
+     * </ul>
+     *
+     * @param tenantId 租户编号
+     * @param status   状态（可空：为空时不限状态）
+     * @param priority 优先级（可空：为空时不限优先级）
+     * @param offset   偏移量（pageNo - 1) * pageSize
+     * @param limit    条数（pageSize）
+     * @return 工单列表（按 id 倒序）
+     */
+    @Select("<script>"
+            + "SELECT t.* FROM itsm_ticket t "
+            + "JOIN (SELECT id FROM itsm_ticket WHERE tenant_id = #{tenantId} AND deleted = 0 "
+            + "<if test='status != null'>AND status = #{status} </if>"
+            + "<if test='priority != null'>AND priority = #{priority} </if>"
+            + "ORDER BY id DESC LIMIT #{offset}, #{limit}) sub ON t.id = sub.id "
+            + "ORDER BY t.id DESC"
+            + "</script>")
+    List<TicketDO> selectPageByDeferredJoin(@Param("tenantId") Long tenantId,
+                                            @Param("status") Integer status,
+                                            @Param("priority") Integer priority,
+                                            @Param("offset") long offset,
+                                            @Param("limit") int limit);
+
+    /**
+     * 延迟关联查工单分页的总数
+     *
+     * 与 {@link #selectPageByDeferredJoin} 的过滤条件保持一致（tenantId / status / priority / deleted）。
+     *
+     * @param tenantId 租户编号
+     * @param status   状态（可空）
+     * @param priority 优先级（可空）
+     * @return 总数
+     */
+    @Select("<script>"
+            + "SELECT COUNT(*) FROM itsm_ticket WHERE tenant_id = #{tenantId} AND deleted = 0 "
+            + "<if test='status != null'>AND status = #{status} </if>"
+            + "<if test='priority != null'>AND priority = #{priority} </if>"
+            + "</script>")
+    long selectCountByDeferredJoin(@Param("tenantId") Long tenantId,
+                                   @Param("status") Integer status,
+                                   @Param("priority") Integer priority);
 
     /**
      * 标记 SLA 已超时（CAS 条件更新）：sla_status = 2

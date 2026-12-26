@@ -80,6 +80,15 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
     @Resource
     private ObjectProvider<TicketEventPublisher> ticketEventPublisherProvider;
 
+    /**
+     * 工单详情缓存（可选，软依赖）：状态投影后写时失效（设计文档 §6.8.1）
+     *
+     * 用 ObjectProvider 是因为本监听器会被 Flowable 引擎构建时收集，不能强依赖缓存 / Redis 基础设施；
+     * 没有缓存服务时跳过。
+     */
+    @Resource
+    private ObjectProvider<cn.iocoder.yudao.module.itsm.service.ticket.cache.TicketCacheService> ticketCacheServiceProvider;
+
     // ========== Flowable 事件（TASK_CREATED） ==========
 
     @Override
@@ -152,6 +161,8 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
             log.debug("[projectStatus][工单({}) 节点({}) 无需更新]", ticket.getId(), taskDefinitionKey);
             return;
         }
+        // 写时失效：状态投影后删除工单详情缓存（设计文档 §6.8.1）
+        evictTicketCache(ticket.getId());
         // 投影成功 → 发「工单已更新」事件（搜索索引跟随状态变化；不通知）
         publishUpdatedQuietly(ticket);
     }
@@ -203,7 +214,29 @@ public class TicketFlowListener extends BpmProcessInstanceStatusEventListener im
         // 关闭是条件更新：已关闭时影响 0 行，重复事件天然幂等
         int updateCount = ticketMapper.close(ticket.getId(), LocalDateTime.now());
         if (updateCount > 0) {
+            // 写时失效：关闭后删除工单详情缓存（设计文档 §6.8.1）
+            evictTicketCache(ticket.getId());
             publishUpdatedQuietly(ticket);
+        }
+    }
+
+    /**
+     * 写时失效：删除工单详情缓存（缓存服务是软依赖，没有则跳过；异常只记日志）
+     *
+     * @param ticketId 工单编号
+     */
+    private void evictTicketCache(Long ticketId) {
+        if (ticketCacheServiceProvider == null) {
+            return;
+        }
+        var cacheService = ticketCacheServiceProvider.getIfAvailable();
+        if (cacheService == null) {
+            return;
+        }
+        try {
+            cacheService.evict(ticketId);
+        } catch (Exception ex) {
+            log.warn("[evictTicketCache][工单({}) 删除详情缓存失败：{}]", ticketId, ex.getMessage());
         }
     }
 
