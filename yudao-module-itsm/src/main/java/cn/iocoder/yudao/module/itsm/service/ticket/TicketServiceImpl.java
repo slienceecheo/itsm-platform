@@ -53,6 +53,9 @@ public class TicketServiceImpl implements TicketService {
     @Resource
     private TicketMapper ticketMapper;
 
+    @Resource
+    private TicketFlowService ticketFlowService;
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
@@ -64,7 +67,9 @@ public class TicketServiceImpl implements TicketService {
         ticket.setReporterDeptId(reporterDeptId);
         ticket.setSlaStatus(SLA_STATUS_NORMAL);
         ticketMapper.insert(ticket);
-        // 2. TODO Task 3：启动 Flowable 流程实例，回写 processInstanceId
+        // 2. 启动 Flowable 流程实例，回写 processInstanceId（同一事务：发起失败则整单回滚）
+        String processInstanceId = ticketFlowService.startFlow(ticket);
+        ticketMapper.updateById(new TicketDO().setId(ticket.getId()).setProcessInstanceId(processInstanceId));
         return ticket.getId();
     }
 

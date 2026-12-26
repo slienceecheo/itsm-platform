@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    ITSM 工单标准流程（流程定义 key = itsm_ticket_flow，与 TicketFlowService#PROCESS_DEFINITION_KEY 保持一致）
+
+    节点：开始 → 分派(assign) → 处理(handle) → 验收(accept) → 网关 → 结束
+
+    注意：
+    1. 「接单」不是流程节点，而是工单自己的动作（1 已分配 → 2 处理中，写 accepted_time），见设计文档 §6.3；
+    2. 候选人的 candidateStrategy 取值见基座 BpmTaskCandidateStrategyEnum：
+       37 发起人部门负责人（分派节点）、34 审批人自选（处理节点，分派人审批通过时选择处理人）、
+       36 发起人自己（验收节点，提交人验收）；
+    3. 网关的通过 / 驳回用流程变量 PROCESS_OUTCOME 区分：PROCESS_OUTCOME = REJECTED 回到处理人（重新处理），
+       其它情况（含未传，走默认连线）为验收通过 → 结束。表达式使用 execution.getVariable(...)，
+       避免变量不存在时抛 PropertyNotFoundException。常量的 Java 定义见 TicketFlowService。
+-->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+             xmlns:flowable="http://flowable.org/bpmn"
+             targetNamespace="http://www.iocoder.cn/itsm">
+
+    <process id="itsm_ticket_flow" name="ITSM 工单标准流程" isExecutable="true">
+
+        <!-- ========== 节点 ========== -->
+
+        <startEvent id="start" name="创建工单"/>
+
+        <!-- 分派：发起人所在部门的负责人（第 1 级）分派处理人；找不到部门负责人时，转交给流程管理员 -->
+        <userTask id="assign" name="分派">
+            <extensionElements>
+                <flowable:candidateStrategy>37</flowable:candidateStrategy>
+                <flowable:candidateParam>1</flowable:candidateParam>
+                <flowable:assignEmptyHandlerType>4</flowable:assignEmptyHandlerType>
+            </extensionElements>
+        </userTask>
+
+        <!-- 处理：分派人审批通过时选择处理人（审批人自选，见 BpmTaskApproveReqVO#nextAssignees） -->
+        <userTask id="handle" name="处理">
+            <extensionElements>
+                <flowable:candidateStrategy>34</flowable:candidateStrategy>
+                <flowable:rejectHandlerType>2</flowable:rejectHandlerType>
+                <flowable:rejectReturnTaskId>assign</flowable:rejectReturnTaskId>
+            </extensionElements>
+        </userTask>
+
+        <!-- 验收：提交人验收（发起人自己）；验收不通过时，驳回到处理节点 -->
+        <userTask id="accept" name="验收">
+            <extensionElements>
+                <flowable:candidateStrategy>36</flowable:candidateStrategy>
+                <flowable:rejectHandlerType>2</flowable:rejectHandlerType>
+                <flowable:rejectReturnTaskId>handle</flowable:rejectReturnTaskId>
+            </extensionElements>
+        </userTask>
+
+        <!-- 网关：验收结果。默认连线为验收通过，保证变量缺失时也走通过 -->
+        <exclusiveGateway id="acceptGateway" name="验收结果" default="flow-accept-approved"/>
+
+        <endEvent id="end" name="结束"/>
+
+        <!-- ========== 连线 ========== -->
+
+        <sequenceFlow id="flow-start" sourceRef="start" targetRef="assign"/>
+        <sequenceFlow id="flow-assign" sourceRef="assign" targetRef="handle"/>
+        <sequenceFlow id="flow-handle" sourceRef="handle" targetRef="accept"/>
+        <sequenceFlow id="flow-accept" sourceRef="accept" targetRef="acceptGateway"/>
+        <!-- 验收驳回：回到处理人重新处理 -->
+        <sequenceFlow id="flow-accept-rejected" sourceRef="acceptGateway" targetRef="handle">
+            <conditionExpression xsi:type="tFormalExpression"><![CDATA[${execution.getVariable('PROCESS_OUTCOME') == 'REJECTED'}]]></conditionExpression>
+        </sequenceFlow>
+        <!-- 验收通过（默认）：结束流程 -->
+        <sequenceFlow id="flow-accept-approved" sourceRef="acceptGateway" targetRef="end"/>
+
+    </process>
+
+</definitions>

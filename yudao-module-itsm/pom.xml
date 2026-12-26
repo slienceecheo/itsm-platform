@@ -17,6 +17,13 @@
     </description>
 
     <dependencies>
+        <!-- BPM 工作流：依赖 Flowable 流程引擎，提供 BpmProcessInstanceApi 等 API -->
+        <dependency>
+            <groupId>cn.iocoder.boot</groupId>
+            <artifactId>yudao-module-bpm</artifactId>
+            <version>${revision}</version>
+        </dependency>
+
         <!-- 业务组件 -->
         <dependency>
             <groupId>cn.iocoder.boot</groupId>

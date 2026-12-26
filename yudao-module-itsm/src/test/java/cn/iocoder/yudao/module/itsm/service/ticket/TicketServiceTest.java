@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.Import;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -32,7 +33,10 @@ import static cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants.TICKET_STATU
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 
 /**
  * {@link TicketServiceImpl} 的单元测试类
@@ -48,6 +52,9 @@ public class TicketServiceTest extends BaseDbUnitTest {
     @Resource
     private TicketMapper ticketMapper;
 
+    @MockitoBean
+    private TicketFlowService ticketFlowService;
+
     // ========== createTicket ==========
 
     @Test
@@ -56,6 +63,7 @@ public class TicketServiceTest extends BaseDbUnitTest {
         TicketCreateReqVO reqVO = new TicketCreateReqVO().setTitle("登录失败")
                 .setContent("无法登录系统").setCategoryId(10L)
                 .setPriority(TicketPriorityEnum.HIGH.getPriority());
+        when(ticketFlowService.startFlow(any())).thenReturn("process-instance-1");
         // 调用
         Long id = ticketService.createTicket(1L, 100L, reqVO);
         // 断言：工单号 T + yyyyMMdd + 4 位序号
@@ -68,6 +76,8 @@ public class TicketServiceTest extends BaseDbUnitTest {
         assertEquals(100L, ticket.getReporterDeptId());
         assertEquals(0, ticket.getSlaStatus());
         assertNull(ticket.getAssigneeId());
+        // 断言：流程实例编号已回写
+        assertEquals("process-instance-1", ticket.getProcessInstanceId());
         // 断言：业务字段
         assertEquals("登录失败", ticket.getTitle());
         assertEquals("无法登录系统", ticket.getContent());
@@ -79,6 +89,7 @@ public class TicketServiceTest extends BaseDbUnitTest {
     public void testCreateTicket_withAssignee() {
         // 准备参数：创建时指定处理人
         TicketCreateReqVO reqVO = buildCreateReqVO("打印机故障").setAssigneeId(200L);
+        when(ticketFlowService.startFlow(any())).thenReturn("process-instance-2");
         // 调用
         Long id = ticketService.createTicket(1L, 100L, reqVO);
         // 断言
@@ -89,12 +100,24 @@ public class TicketServiceTest extends BaseDbUnitTest {
     public void testCreateTicket_ticketNoIncrement() {
         // 准备参数
         String prefix = "T" + LocalDate.now().format(TICKET_NO_DATE_FORMATTER);
+        when(ticketFlowService.startFlow(any())).thenReturn("process-instance-3", "process-instance-4");
         // 调用：连续创建 2 张工单
         Long id1 = ticketService.createTicket(1L, 100L, buildCreateReqVO("第一个工单"));
         Long id2 = ticketService.createTicket(1L, 100L, buildCreateReqVO("第二个工单"));
         // 断言：当日序号自增
         assertEquals(prefix + "0001", ticketMapper.selectById(id1).getTicketNo());
         assertEquals(prefix + "0002", ticketMapper.selectById(id2).getTicketNo());
+    }
+
+    @Test
+    public void testCreateTicket_startFlowFailed_rollback() {
+        // 准备参数：启动流程失败
+        TicketCreateReqVO reqVO = buildCreateReqVO("流程启动失败");
+        when(ticketFlowService.startFlow(any())).thenThrow(new RuntimeException("流程启动失败"));
+        // 调用，并断言：异常向上抛出
+        assertThrows(RuntimeException.class, () -> ticketService.createTicket(1L, 100L, reqVO));
+        // 断言：工单插入随事务回滚，没有残留数据
+        assertEquals(0L, ticketMapper.selectCount());
     }
 
     // ========== getTicket ==========
