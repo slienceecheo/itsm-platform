@@ -151,6 +151,8 @@ public class TicketServiceImpl implements TicketService {
     // 事务的读视图在第一次一致性读时确定，重试时的普通 SELECT 仍看不到并发事务刚提交的工单号，
     // 会重复生成同一个号、白白消耗掉重试次数。READ_COMMITTED 让每条语句取新快照，重试才真正有效。
     // 本方法内没有「同一行读两次必须一致」的依赖，降级是安全的。
+    // 注意：本方法要求作为事务的最外层调用（目前唯一的调用方是 Controller）；若被嵌套进另一个隔离级别不同的事务，
+    // Spring 会抛 IllegalTransactionStateException（参与已有事务时不允许声明不同的隔离级别）。
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     @DataPermission(enable = false) // 建单是写入流程：生成工单号需跨可见范围取最大号；启动流程触发的状态投影也不应按操作人数据范围过滤
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
