@@ -110,7 +110,7 @@ flowchart LR
 | 保留模块 | `yudao-dependencies` / `yudao-framework` / `yudao-server` / `yudao-module-system` / `yudao-module-infra` / `yudao-module-bpm` / **`yudao-module-itsm`（新建，自研）** | — |
 
 > 基座改动只有 3 处，全部是配置 / 依赖，没有一行基座 Java 源码被改：
-> `pom.xml`（`<module>yudao-module-itsm</module>`）、`yudao-server/pom.xml`（加 `yudao-module-itsm` 依赖）、`.gitignore`（加 `.flattened-pom.xml`）。`yudao-module-bpm` 的启用已在基座初始化提交 `4c46416` 完成。
+> `pom.xml`（`<module>yudao-module-itsm</module>`）、`yudao-server/pom.xml`（加 `yudao-module-itsm` 依赖）、`.gitignore`（加 `.flattened-pom.xml`）。`yudao-module-bpm` 的启用已在基座初始化提交 `bd13b34` 完成。
 
 ---
 
@@ -284,7 +284,7 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 | SSE 实时推送 | **未做**（可选） | 基座有 `SseController` / `SseSenderApi` | 未接入，通知只落站内信 |
 | 限流 | **未用** | 基座 `@RateLimiter` 可用 | 没有接口标注 `@RateLimiter`（设计文档 §6.8.3 写的是「标一个即可」，本轮只做了 `@Idempotent`，见已知限制） |
 
-**基座改动清单**（相对基座 `4c46416`）：`pom.xml`（+2 行模块声明）、`yudao-server/pom.xml`（+6 行 itsm 依赖）、`.gitignore`（+2 行 `.flattened-pom.xml`）。**新增文件**：`yudao-module-itsm/`（全部自研，79 个主类 / 43 个测试类）、`sql/mysql/itsm.sql`、`docker-compose.yml`、`README.md`、`docs/itsm-api.md`。**没有任何一行基座 Java 源码 / 配置文件被修改**。
+**基座改动清单**（相对基座 `bd13b34`）：`pom.xml`（+2 行模块声明）、`yudao-server/pom.xml`（+6 行 itsm 依赖）、`.gitignore`（+2 行 `.flattened-pom.xml`）。**新增文件**：`yudao-module-itsm/`（全部自研，79 个主类 / 43 个测试类）、`sql/mysql/itsm.sql`、`docker-compose.yml`、`README.md`、`docs/itsm-api.md`。**没有任何一行基座 Java 源码 / 配置文件被修改**。
 
 **自研规模**：`yudao-module-itsm` 主代码 79 个 `.java`（约 6800 行，含注释），测试 43 个类、404 个用例。
 
