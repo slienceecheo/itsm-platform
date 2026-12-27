@@ -256,7 +256,7 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 - SLA 扫描：`infra_job` 里的 `slaScanJob` 每分钟跑一次（`0 */1 * * * ?`），也可在「基础设施 → 定时任务」手动触发一次，或调用 `PUT /admin-api/infra/job/trigger?id=<jobId>`（权限 `infra:job:trigger`，admin 有全部菜单）；
 - 权限校验：`GET /admin-api/system/auth/get-permission-info` 会返回 ITSM 菜单树（`ITSM 工单 / 工单管理 / 报表 / SLA 规则`）。
 
-> ⚠️ 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（Docker 未运行、本机 Redis 未启动，起不了 yudao-server）；接口路径与权限来自 Controller 源码，SQL 在真实 MySQL 8.4 验证过，状态投影 / SLA / 缓存 / 权限由 403 个测试（含 Flowable 真引擎 H2 集成）验证。第一次跑如有不符请以实际为准。
+> ⚠️ 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（Docker 未运行、本机 Redis 未启动，起不了 yudao-server）；接口路径与权限来自 Controller 源码，SQL 在真实 MySQL 8.4 验证过，状态投影 / SLA / 缓存 / 权限由 404 个测试（含 Flowable 真引擎 H2 集成）验证。第一次跑如有不符请以实际为准。
 
 ---
 
@@ -286,7 +286,7 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 
 **基座改动清单**（相对基座 `4c46416`）：`pom.xml`（+2 行模块声明）、`yudao-server/pom.xml`（+6 行 itsm 依赖）、`.gitignore`（+2 行 `.flattened-pom.xml`）。**新增文件**：`yudao-module-itsm/`（全部自研，79 个主类 / 43 个测试类）、`sql/mysql/itsm.sql`、`docker-compose.yml`、`README.md`、`docs/itsm-api.md`。**没有任何一行基座 Java 源码 / 配置文件被修改**。
 
-**自研规模**：`yudao-module-itsm` 主代码 79 个 `.java`（约 6800 行，含注释），测试 43 个类、403 个用例。
+**自研规模**：`yudao-module-itsm` 主代码 79 个 `.java`（约 6800 行，含注释），测试 43 个类、404 个用例。
 
 ---
 
@@ -345,14 +345,14 @@ UPDATE system_dept SET leader_user_id = 1 WHERE id = 103;
 ## 测试
 
 ```bash
-# 模块测试（403 用例；需要 JDK 17，无外部依赖：H2 内存库 + mock，不需要 MySQL / Redis）
+# 模块测试（404 用例；需要 JDK 17，无外部依赖：H2 内存库 + mock，不需要 MySQL / Redis）
 mvn -B -q -pl yudao-module-itsm test
 
 # 整体编译（含 yudao-server）
 mvn -B -q -pl yudao-server -am compile -DskipTests
 ```
 
-**当前：403 个用例全部通过**（`yudao-module-itsm` 43 个测试类）。不追求覆盖率数字，只给每个设计点配一个有意义的断言：
+**当前：404 个用例全部通过**（`yudao-module-itsm` 43 个测试类）。不追求覆盖率数字，只给每个设计点配一个有意义的断言：
 
 | 覆盖面 | 主要测试类 | 说明 |
 |---|---|---|
@@ -424,7 +424,7 @@ itsm/
 ├── yudao-module-infra/              # 基座原样（0 改动）
 ├── yudao-module-bpm/                # 基座原样（0 改动）
 ├── yudao-server/                    # 基座（pom 加 itsm 依赖；Dockerfile 原样）
-└── yudao-module-itsm/               # ★ 自研模块（79 主类 / 43 测试类 / 403 用例）
+└── yudao-module-itsm/               # ★ 自研模块（79 主类 / 43 测试类 / 404 用例）
     ├── pom.xml
     └── src/
         ├── main/java/cn/iocoder/yudao/module/itsm/
@@ -452,7 +452,7 @@ itsm/
         │   ├── bpmn/itsm_ticket_flow.bpmn20.xml     # 流程定义（启动时按租户部署）
         │   └── sql/itsm_notify_template.sql         # 4 个模板（已并入 sql/mysql/itsm.sql；此文件供契约测试读取）
         └── test/
-            ├── java/...                              # 43 个测试类 / 403 用例
+            ├── java/...                              # 43 个测试类 / 404 用例
             └── resources/
                 ├── application-unit-test.yaml
                 └── sql/                              # H2 建表（含 flowable/ LEGACY 版）

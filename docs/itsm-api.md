@@ -292,7 +292,7 @@ curl -s "$BASE/itsm/ticket/report/summary" "${H1[@]}"
 > 用 `admin`（`test1`）走会在第 3 步失败：admin 的部门 103 的负责人是用户 104（普通角色 2，没有 `itsm:ticket:update`），分派任务落在 104 身上。admin 自己权限够（过得了 `@PreAuthorize`），但 Flowable 任务审批人校验 `validateTask` 会抛 `TASK_OPERATE_FAIL_ASSIGN_NOT_SELF` → 返回业务错误码 `1_009_005_001`（HTTP 200，`msg` = 「操作失败，原因：该任务的审批人不是你」）；换成用户 104 调则是 `code = 403`（缺 `itsm:ticket:update`）。这也是为什么示例改用 `yuanma`（部门 106，负责人 = 自己）。
 
 > 上面这组 curl **没有在编写文档的机器上对真实服务跑过**（本机 Docker 未运行、Redis 未启动，无法起 yudao-server）；
-> 接口路径、参数、权限来自 Controller / VO 源码，SQL 与状态投影逻辑由 403 个单测 + H2 集成测试验证；请以实际运行为准，发现不符请提 issue。
+> 接口路径、参数、权限来自 Controller / VO 源码，SQL 与状态投影逻辑由 404 个单测 + H2 集成测试验证；请以实际运行为准，发现不符请提 issue。
 
 ---
 
