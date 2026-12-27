@@ -385,7 +385,7 @@ mvn -B -q -pl yudao-server -am compile -DskipTests
 9. **`assignTicket` 的 `assigneeId` 不校验租户归属**：只校验 `AdminUserApi.getUser(assigneeId)` 存在且启用，没校验该用户是否属于当前租户（基座 `AdminUserApi` 是跨租户查询）。单租户使用没问题；多租户开放给外部管理员时需要补。
 10. **报表是 tenant-wide、`getTicket` 的可见性校验在 Java 层**：报表不按工单三级可见范围过滤（决策 7）；`getTicket` 走缓存 / 不带数据权限的 SQL，可见性由 `ItsmTicketDataPermissionRule#isVisible` 在 Java 侧补齐（`isVisible` 与 SQL 分支同样防御 `loginUser.id == null`；`rule` 软依赖缺失时 fail-open，仅测试切片会没有该 Bean）。
 11. **深分页只支持 `status` / `priority` 过滤**：带 `keyword` 或 `createTime` 时退回普通分页；`offset > 1000` 才触发延迟关联（阈值可配 `yudao.itsm.ticket.deep-page-offset-threshold`）。
-12. **`ticketNo` 生成不是原子的（并发冲突有重试兜底）**：取当日最大号 + 1；并发创建撞 `uk_ticket_no` 时会重新取号并重试插入最多 3 次（含首次），仍失败则抛 `DuplicateKeyException` 回滚事务（不会重号）。重试在插入语句级别完成，Flowable 流程只在插入成功后启动一次；后续如需彻底消除冲突可换 Redis INCR 或序列表。
+12. **`ticketNo` 生成不是原子的（并发冲突有重试兜底）**：取当日最大号 + 1；并发创建撞 `uk_ticket_no` 时会重新取号并重试插入最多 3 次（含首次），仍失败则抛 `DuplicateKeyException` 回滚事务（不会重号）。重试在插入语句级别完成，Flowable 流程只在插入成功后启动一次。**`createTicket` 的事务隔离级别显式设为 `READ_COMMITTED`**：MySQL 默认的 `REPEATABLE_READ` 下事务读视图在首次一致性读时固定，重试的普通 SELECT 看不到并发事务刚提交的号，重试会空转，因此必须降级；`TicketCreateRetryTest` 有一条注解契约测试钉住这个隔离级别。后续如需彻底消除冲突可换 Redis INCR 或序列表。
 13. **`infra_job` 插入不会自动进 Quartz**：`itsm.sql` 插了任务配置，但 Quartz 调度计划（`QRTZ_*`）不会凭空出现——部署后必须调一次 `POST /admin-api/infra/job/sync`（或管理端编辑保存一次）。`ticketEsSyncJob` 默认 `status = 2 STOP`（db 模式没有该 Bean）。
 14. **其它租户看不到 ITSM 菜单**：只授权了租户 1 的 `super_admin`；租户 121/122/166 等用套餐 111/114，需要把 `26000..26016` 加进 `system_tenant_package.menu_ids`。
 15. **`local` profile 的 `mock-enable=true` / 验证码关闭只适合本地**；`docker-compose.yml` 里 server 默认还是 `local` profile，生产部署要改 `--yudao.security.mock-enable=false` 等。

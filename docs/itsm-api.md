@@ -90,7 +90,7 @@
 
 - 响应：`CommonResult<Long>`（新工单编号）
 - 副作用：生成 `ticketNo = T{yyyyMMdd}{4 位当日序号}`；写入 `reporterId = 当前登录用户`、`reporterDeptId = 当前登录用户部门`（快照）；按 `(categoryId, priority)` 匹配 `itsm_sla_rule` 算 `slaDueTime = now + durationMinutes`（无规则则为 `null`）；启动 Flowable 流程实例并回写 `processInstanceId`；事务提交后发 `ticket_created` 事件（db 模式无消费者、静默短路）。
-- 并发注意：`ticketNo` 取「当日最大号 + 1」；并发创建撞 `uk_ticket_no` 唯一索引时，服务端会重新取号并重试插入（最多 3 次，含首次），仍冲突才抛错回滚（不会重号，也不会因一次冲突直接丢单）。
+- 并发注意：`ticketNo` 取「当日最大号 + 1」；并发创建撞 `uk_ticket_no` 唯一索引时，服务端会重新取号并重试插入（最多 3 次，含首次），仍冲突才抛错回滚（不会重号，也不会因一次冲突直接丢单）。`createTicket` 的事务隔离级别是 `READ_COMMITTED`（MySQL 默认 `REPEATABLE_READ` 下重试看不到并发事务刚提交的号，重试会空转）。
 
 ### 1.2 工单分页
 

@@ -36,6 +36,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
 
@@ -145,7 +146,12 @@ public class TicketServiceImpl implements TicketService {
     private ObjectProvider<ItsmTicketDataPermissionRule> dataPermissionRuleProvider;
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    // 隔离级别降为 READ_COMMITTED：generateTicketNo 是「先读最大号再插」的乐观做法，
+    // 撞 uk_ticket_no 后要重新取号重试；而 MySQL InnoDB 默认的 REPEATABLE_READ 下，
+    // 事务的读视图在第一次一致性读时确定，重试时的普通 SELECT 仍看不到并发事务刚提交的工单号，
+    // 会重复生成同一个号、白白消耗掉重试次数。READ_COMMITTED 让每条语句取新快照，重试才真正有效。
+    // 本方法内没有「同一行读两次必须一致」的依赖，降级是安全的。
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     @DataPermission(enable = false) // 建单是写入流程：生成工单号需跨可见范围取最大号；启动流程触发的状态投影也不应按操作人数据范围过滤
     public Long createTicket(Long reporterId, Long reporterDeptId, TicketCreateReqVO createReqVO) {
         // 1. 插入工单
@@ -567,17 +573,17 @@ public class TicketServiceImpl implements TicketService {
      *     <li>并发窗口：两个请求各自读到同一个最大号（或跨租户各自读到相同前缀）→ 生成相同 ticketNo；</li>
      *     <li>第一个插入成功但未提交，第二个插入在唯一索引上等待行锁；第一个提交后第二个收到唯一键冲突
      *         （MySQL 1062 / H2 23505，Spring 统一翻译为 {@link DuplicateKeyException}）。</li>
+     *     <li>唯一键冲突只回滚当前语句，不中止事务；异常在方法内部被捕获，不会穿过 {@code @Transactional}
+     *         代理，因此事务不会被标记 rollback-only。</li>
      * </ul>
-     * 关键点：冲突发生在「先读后插，读时不加锁」（普通 SELECT，不是 SELECT ... FOR UPDATE），
-     * MySQL InnoDB（含默认 REPEATABLE_READ：快照在事务内第一次一致性读时建立，唯一键冲突检查走当前读）
-     * 与 H2 的 READ COMMITTED 下，第二个事务的下一条普通 SELECT 都会读到已提交的新行，
-     * 因此重试时 {@link #generateTicketNo()} 能拿到更大的序号。异常在方法内部被捕获，不会穿过
-     * {@code @Transactional} 代理，事务不会被标记 rollback-only；唯一键冲突只回滚当前语句，不中止事务。
-     * H2 的 MVStore 唯一索引冲突同样只让当前语句失败、事务可继续。
      *
-     * <p>注意：若未来把 {@code createTicket} 改为 MySQL SERIALIZABLE 隔离级别、或给 {@code generateTicketNo}
-     * 的查询加了 FOR UPDATE，这里会变成死锁/等待而不是冲突，需要重新评估。流程启动
-     * （{@link TicketFlowService#startFlow}）在插入成功之后才执行，因此重试不会重复启动流程。
+     * <p><b>重试能拿到更大的号，依赖 {@link #createTicket} 的 {@code isolation = READ_COMMITTED}</b>：
+     * MySQL InnoDB 默认 REPEATABLE_READ 会在事务内第一次一致性读时固定读视图，冲突行在快照之后才提交，
+     * 重试时的普通 SELECT 看不到它 → 重复生成同一个号 → 空耗重试次数。READ_COMMITTED 每条语句取新快照，
+     * 才能读到冲突行并 +1。若把 {@code createTicket} 的隔离级别改回默认，本重试在真实并发下不再生效
+     * （行为退化为「照旧抛冲突异常」），此时应改为 {@code SELECT ... FOR UPDATE} 加锁取号或 Redis INCR。
+     *
+     * <p>流程启动（{@link TicketFlowService#startFlow}）在插入成功之后才执行，因此重试不会重复启动流程。
      *
      * @param ticket 已填好全部字段、尚不含 ticketNo 的工单（成功后被写入 id）
      */
@@ -608,7 +614,9 @@ public class TicketServiceImpl implements TicketService {
      * 1. 查询时忽略租户：uk_ticket_no 是「工单号」单列唯一索引（设计 §5.1），跨租户也不能重号；
      * 2. 并发创建可能生成相同工单号：由 {@link #insertTicketWithTicketNoRetry} 捕获
      *    {@code DuplicateKeyException} 后重新取最大号 + 1 重试，最多 3 次，仍冲突才抛错让事务回滚
-     *    （不会重号，也不会静默丢单）。
+     *    （不会重号，也不会静默丢单）。重试能读到并发事务刚提交的号，前提是调用方事务为
+     *    READ_COMMITTED（见 {@code createTicket} 上的隔离级别说明）；
+     * 3. 号段用尽（当日超过 9999 单）抛 {@link cn.iocoder.yudao.module.itsm.enums.ErrorCodeConstants#TICKET_NO_EXCEED}。
      */
     private String generateTicketNo() {
         String prefix = "T" + LocalDate.now().format(TICKET_NO_DATE_FORMATTER);

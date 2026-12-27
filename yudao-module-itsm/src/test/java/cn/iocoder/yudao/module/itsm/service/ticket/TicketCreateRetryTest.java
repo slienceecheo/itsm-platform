@@ -15,6 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -23,6 +25,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -147,6 +150,19 @@ public class TicketCreateRetryTest extends BaseMockitoUnitTest {
         return new TicketCreateReqVO().setTitle(title)
                 .setContent("内容：" + title)
                 .setPriority(TicketPriorityEnum.MEDIUM.getPriority());
+    }
+
+    @Test
+    public void testCreateTicket_isolationIsReadCommitted() throws Exception {
+        // 契约测试：重试能否读到并发事务刚提交的工单号，完全取决于这个隔离级别。
+        // MySQL 默认 REPEATABLE_READ 下事务读视图在首次一致性读时固定，重试的普通 SELECT 看不到新提交的行，
+        // 重试会空转；一旦有人把隔离级别改回默认（或删掉该属性），本测试失败，提示这条链路已被破坏。
+        Transactional transactional = TicketServiceImpl.class
+                .getMethod("createTicket", Long.class, Long.class, TicketCreateReqVO.class)
+                .getAnnotation(Transactional.class);
+        assertNotNull(transactional, "createTicket 必须标注 @Transactional");
+        assertEquals(Isolation.READ_COMMITTED, transactional.isolation(),
+                "createTicket 必须是 READ_COMMITTED，否则 ticketNo 冲突重试在 MySQL 默认隔离级别下无效");
     }
 
 }
